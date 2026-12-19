@@ -1,0 +1,11 @@
+test_byte_stream (__main__.TestPose.test_byte_stream) ... ok
+test_crc_and_header_recovery (__main__.TestPose.test_crc_and_header_recovery) ... ok
+test_every_split (__main__.TestPose.test_every_split) ... ok
+test_invalid_data (__main__.TestPose.test_invalid_data) ... ok
+test_layout (__main__.TestPose.test_layout) ... ok
+test_noise_buffer_bound (__main__.TestPose.test_noise_buffer_bound) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.004s
+
+OK

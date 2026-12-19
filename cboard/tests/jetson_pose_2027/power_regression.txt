@@ -1,0 +1,11 @@
+PASS F01 boot without referee, original 170 W for chassis and cap
+PASS F02 online with only one core packet is not offline fallback
+PASS F03 online 80 W / 20 J existing buffer algorithm, reserved bytes ignored
+PASS F04 online chassis power disabled does not select offline power
+PASS F05 online zero ceiling / low buffer still zero
+PASS F06 online existing ceiling retained
+PASS F07 fresh link but stale core data does not masquerade as offline
+PASS F08 actual RX link timeout restores original offline power, not last online value
+PASS F09 reconnect needs both core packets, then uses actual online limit
+PASS F10 stale queued online snapshot retains existing protection
+PASS F11 explicit offline restores limit; existing invalid-number protection remains

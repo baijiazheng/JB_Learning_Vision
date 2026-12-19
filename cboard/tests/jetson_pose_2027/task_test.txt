@@ -1,0 +1,1 @@
+PASS actual AI task: 4ms cadence across tick wrap, no empty/stale transmission, no retry of stale sample after busy, no host command publication

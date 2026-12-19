@@ -1,0 +1,58 @@
+Target: DevC ; host clang syntax only
+PASS User/device/referee.c
+PASS User/task/referee.c
+PASS User/module/chassis.c
+PASS User/module/cap.c
+PASS User/task/ctrl_shoot.c
+PASS Core/Src/usart.c
+PASS User/module/shoot.c
+PASS User/task/cap.c
+PASS User/task/init.c
+PASS User/task/ctrl_chassis.c
+PASS User/device/ai.c
+PASS User/device/can.c
+PASS User/component/ui.c
+PASS User/task/command.c
+PASS User/task/user_task.c
+PASS User/bsp/c/uart.c
+PASS Core/Src/stm32f4xx_it.c
+PASS User/bsp/c/console.c
+PASS User/bsp/c/usb.c
+PASS User/task/cli.c
+PASS User/task/ai.c
+PASS USB_DEVICE/App/usbd_cdc_if.c
+PASS USB_DEVICE/App/usbd_desc.c
+PASS USB_DEVICE/Target/usbd_conf.c
+PASS User/component/FreeRTOS_CLI.c
+Target: Debug ; host clang syntax only
+PASS User/device/referee.c
+PASS User/task/referee.c
+PASS User/module/chassis.c
+PASS User/module/cap.c
+PASS User/task/ctrl_shoot.c
+PASS Core/Src/usart.c
+PASS User/module/shoot.c
+PASS User/task/cap.c
+PASS User/task/init.c
+PASS User/task/ctrl_chassis.c
+PASS User/device/ai.c
+PASS User/device/can.c
+PASS User/component/ui.c
+PASS User/task/command.c
+PASS User/task/user_task.c
+PASS User/bsp/c/uart.c
+PASS Core/Src/stm32f4xx_it.c
+PASS User/bsp/c/console.c
+PASS User/bsp/c/usb.c
+PASS User/task/cli.c
+PASS User/task/ai.c
+PASS USB_DEVICE/App/usbd_cdc_if.c
+PASS USB_DEVICE/App/usbd_desc.c
+PASS USB_DEVICE/Target/usbd_conf.c
+PASS User/component/FreeRTOS_CLI.c
+Extra checks: DevC
+PASS User/task/atti_esti.c 
+PASS User/task/ai.c -DAI_USB_POSE_TELEMETRY=0
+Extra checks: Debug
+PASS User/task/atti_esti.c 
+PASS User/task/ai.c -DAI_USB_POSE_TELEMETRY=0

@@ -1,0 +1,21 @@
+Baseline: RMUL2027_UART1_CLI_USB_AI_bench.zip
+Changed existing files:
+README_PORTS_2027.md
+README_RM2027.md
+User/device/referee.c
+User/device/referee.h
+User/module/cap.c
+User/module/cap.h
+User/module/chassis.c
+User/task/cap.c
+Added files (including this audit):
+README_POWER_FALLBACK.md
+tests/power_fallback/audit.txt
+tests/power_fallback/regression.txt
+tests/power_fallback/run_tests.py
+tests/power_fallback/syntax_check.txt
+tests/power_fallback/test_power.c
+tests/power_fallback/test_results.txt
+Removed: none
+All other existing files byte-identical: 353
+Source modifications exactly match six-file allowlist.

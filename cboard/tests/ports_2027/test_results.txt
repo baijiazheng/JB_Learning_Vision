@@ -1,0 +1,15 @@
+PASS P01 line editor: pasted commands and CRLF
+PASS P02 backspace, 63-char limit, overflow, invalid byte and RX gap reject
+PASS P03 real USART6 console DMA IDLE / entire pasted input
+PASS P04 circular DMA wrap / duplicate idle events / ordered queue read
+PASS P05 overflow and UART error: discontinuity, restart failure, recovery
+PASS P06 console TX length, literal percent, timeout and recovery
+PASS P07 real USB CDC callbacks: actual packet lengths and immediate rearm
+PASS P08 CDC line coding metadata read/write
+PASS P09 USB RX queue overflow and recovery, partial read
+PASS P10 USB TX busy never overwrites in-flight buffer; completion tracked
+PASS P11 disconnect, reconnect and suspend invalidate old queued bytes
+PASS P12 CDC rearm failure detected, partial RX invalidated, retry from task
+PASS P13 legacy packet diagnostics through actual USB BSP: split and concatenated
+PASS P14 diagnostic CRC rejection, partial timeout, recent validity and reconnect
+PASS P15 original MCU telemetry size/ID/CRC over USB, neutral bench notice

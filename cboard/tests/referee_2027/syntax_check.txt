@@ -1,0 +1,36 @@
+Target: DevC ; host clang syntax only
+PASS User/device/referee.c
+PASS User/task/referee.c
+PASS User/module/chassis.c
+PASS User/module/cap.c
+PASS User/task/ctrl_shoot.c
+PASS Core/Src/usart.c
+PASS User/module/shoot.c
+PASS User/task/cap.c
+PASS User/task/init.c
+PASS User/task/ctrl_chassis.c
+PASS User/device/ai.c
+PASS User/device/can.c
+PASS User/component/ui.c
+PASS User/task/command.c
+PASS User/task/user_task.c
+PASS User/bsp/c/uart.c
+PASS Core/Src/stm32f4xx_it.c
+Target: Debug ; host clang syntax only
+PASS User/device/referee.c
+PASS User/task/referee.c
+PASS User/module/chassis.c
+PASS User/module/cap.c
+PASS User/task/ctrl_shoot.c
+PASS Core/Src/usart.c
+PASS User/module/shoot.c
+PASS User/task/cap.c
+PASS User/task/init.c
+PASS User/task/ctrl_chassis.c
+PASS User/device/ai.c
+PASS User/device/can.c
+PASS User/component/ui.c
+PASS User/task/command.c
+PASS User/task/user_task.c
+PASS User/bsp/c/uart.c
+PASS Core/Src/stm32f4xx_it.c

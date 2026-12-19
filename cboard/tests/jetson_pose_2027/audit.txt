@@ -1,0 +1,23 @@
+Changed original files:
+User/device/ai.c
+User/task/ai.c
+User/task/atti_esti.c
+User/task/init.c
+User/task/user_task.h
+tests/ports_2027/test_ports.c
+Added files:
+README_JETSON_POSE.md
+User/device/ai_pose_telemetry.h
+tests/jetson_pose_2027/golden.hex
+tests/jetson_pose_2027/power_regression.txt
+tests/jetson_pose_2027/python_tests.txt
+tests/jetson_pose_2027/referee_regression.txt
+tests/jetson_pose_2027/run_task_test.py
+tests/jetson_pose_2027/syntax_check.txt
+tests/jetson_pose_2027/task_test.txt
+tests/jetson_pose_2027/test_pose.py
+tests/jetson_pose_2027/test_task.c
+tests/jetson_pose_2027/usb_tests.txt
+tools/jetson_pose_receive.py
+Removed: none
+All other original files byte-identical.

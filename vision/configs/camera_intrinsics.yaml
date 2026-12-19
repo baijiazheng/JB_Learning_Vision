@@ -1,0 +1,10 @@
+pattern_type: chessboard
+pattern_cols: 11
+pattern_rows: 8
+center_distance_mm: 15
+image_width: 1440
+image_height: 1080
+calibrate_rms_px: 0.10350167613088566
+mean_reprojection_error_px: 0.092598818378515205
+camera_matrix: [1763.9750669192197, 0, 704.06799121982829, 0, 1763.8062887357355, 548.13641614843664, 0, 0, 1]
+distort_coeffs: [-0.065262252201262444, 0.10178680522442805, -7.557948718358559e-05, 0.00022480823616845185, 0]

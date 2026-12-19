@@ -1,0 +1,50 @@
+PASS 01 CRC8/CRC16 vs original tables (1024 lengths)
+PASS 02 2027 0x0201/0x0202 offsets and all 50 split boundaries
+PASS 03 byte-at-a-time and concatenated frames
+PASS 04 old 13-byte 0x0201 is rejected without losing following frame
+PASS 05 old 16-byte 0x0202 is rejected
+PASS 06 removed/unknown ID skips by frame length
+PASS 07 bad CRC8 rejected / following valid frame recovered
+PASS 08 bad CRC16 rejected / following valid frame recovered
+PASS 09 leading noise / resynchronization
+PASS 10 oversized header / bounded length
+PASS 11 truncated frame / explicit partial reset
+PASS 12 all 20 fixed common-link receive lengths / mismatch rejection
+PASS 13 independent field offset fixtures / signed and bitfield decoding
+PASS 14 independent 500ms core freshness / link cannot refresh stale data
+PASS 15 clock wrap, robot ID change and reserved ID rejection
+PASS 16 max 127-byte common frame and variable 0x0301 length
+PASS 17 all six 0x0301 UI packet variants / client ID, length, CRC
+PASS 18 15-byte UI figure wire bit layout (literal fixture)
+PASS 19 randomized input bounds (2,048,000 bytes)
+PASS D01 absent data never displayed as valid zero
+PASS D02 official byte fixtures through decoded status and dashboard labels
+PASS D03 independent packet expiry and historical event age
+PASS D04 nonfinite, negative, out-of-display-range, wrong device and invalid local values
+PASS D05 every row has unique identity, bounds, exact 60-byte string packet, CRC and zero padding
+PASS D06 initial cleanup, add cycle, retry without commit and modify cycle
+PASS D07 periodic redraw and new ID/session/disconnect recovery
+PASS D08 scheduler millisecond rollover
+PASS D09 invalid identity clears session and null-payload interaction leaves no state
+PASS T01 real RX task parser over simulated DMA split chunks
+PASS T02 real RX circular buffer wrap
+PASS T03 real UI HAL busy, 40ms pacing, retry of same action and DMA buffer preservation
+PASS T04 real UI complete dashboard: delete/add, strings, paired graphics and CRC
+PASS T05 real UI robot-ID switch and stale status suppresses sends
+PASS T06 real read-only telemetry distributor and invalidation
+PASS T07 real RX gap discard and UART error restart
+PASS P01 line editor: pasted commands and CRLF
+PASS P02 backspace, 63-char limit, overflow, invalid byte and RX gap reject
+PASS P03 real USART6 console DMA IDLE / entire pasted input
+PASS P04 circular DMA wrap / duplicate idle events / ordered queue read
+PASS P05 overflow and UART error: discontinuity, restart failure, recovery
+PASS P06 console TX length, literal percent, timeout and recovery
+PASS P07 real USB CDC callbacks: actual packet lengths and immediate rearm
+PASS P08 CDC line coding metadata read/write
+PASS P09 USB RX queue overflow and recovery, partial read
+PASS P10 USB TX busy never overwrites in-flight buffer; completion tracked
+PASS P11 disconnect, reconnect and suspend invalidate old queued bytes
+PASS P12 CDC rearm failure detected, partial RX invalidated, retry from task
+PASS P13 legacy packet diagnostics through actual USB BSP: split and concatenated
+PASS P14 diagnostic CRC rejection, partial timeout, recent validity and reconnect
+PASS P15 original MCU telemetry size/ID/CRC over USB, neutral bench notice

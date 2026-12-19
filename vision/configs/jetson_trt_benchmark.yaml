@@ -1,0 +1,20 @@
+# Jetson Orin NX 8GB: camera + Infantry TensorRT detector throughput test only.
+# This file is NOT for PnP/control because it intentionally does not contain calibration/control data.
+yolo_name: tensorrt
+trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
+trt_min_confidence: 0.25
+recognize_all: true
+trt_model_bgr: false
+trt_profile_gpu: false
+trt_zero_copy_raw: false
+trt_cuda_graph: false
+trt_log_interval: 300
+use_roi: false
+
+camera_name: hikrobot
+camera_width: 1280
+camera_height: 960
+disable_camera_fps_limit: true
+exposure_ms: 4.0
+gain: 16.9
+vid_pid: "2bdf:0001"

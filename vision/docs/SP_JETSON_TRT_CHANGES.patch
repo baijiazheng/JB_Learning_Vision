@@ -1,0 +1,2639 @@
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/CHANGELOG_JETSON_TRT.md /mnt/data/sp_mod/sp_vision_25-main/CHANGELOG_JETSON_TRT.md
+--- /mnt/data/sp_src/sp_vision_25-main/CHANGELOG_JETSON_TRT.md	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/CHANGELOG_JETSON_TRT.md	2026-12-06 11:01:07.818981039 +0000
+@@ -0,0 +1,15 @@
++# Jetson TensorRT modification log
++
++- Replaced the default SP armor YOLO backend with `YOLOTRT`.
++- Copied the tested Infantry TensorRT runner, CUDA letterbox, decoder and Infantry->SP Armor adapter.
++- Added the exact `praysky_coord_noe2e_0331_640x640_fp16.engine` (SHA256 `9bd2a6cdc141f914f47de17331c62cec37807111db824d0c3ddfc5d0d6221620`).
++- Preserved SP Solver/PnP, Tracker/EKF, Aimer, Planner/TinyMPC and board/gimbal communication code.
++- Replaced OpenVINO-based `MultiThreadDetector` internals with the same TensorRT `YOLO` interface.
++- Made original OpenVINO armor backends optional and disabled by default on Jetson.
++- Kept auto-buff and omniperception source code, but made them optional because the supplied armor engine cannot replace their separate OpenVINO models.
++- Removed the HikRobot hard 150-FPS cap and 1-ms capture sleep.
++- Changed HikRobot Bayer conversion to explicit OpenCV BGR to match the Infantry model preprocessing path.
++- Changed HikRobot frame queue to keep the newest frame to reduce control latency.
++- Added optional camera width/height YAML settings without forcing a new resolution in the full SP control configs.
++- Fixed Tracker image-center sorting to use `center_norm`, removing the hard-coded 1440x1080 assumption.
++- Added `trt_mapping_test`, `trt_camera_benchmark`, Jetson environment/build scripts and documentation.
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/CMakeLists.txt /mnt/data/sp_mod/sp_vision_25-main/CMakeLists.txt
+--- /mnt/data/sp_src/sp_vision_25-main/CMakeLists.txt	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/CMakeLists.txt	2026-12-06 11:00:39.397596890 +0000
+@@ -1,74 +1,116 @@
+-cmake_minimum_required(VERSION 3.16.3)
++cmake_minimum_required(VERSION 3.18)
+ 
+-project(sp_vision)
++project(sp_vision LANGUAGES CXX CUDA)
+ 
+ set(CMAKE_CXX_STANDARD 17)
+-set(CMAKE_BUILD_TYPE Release)
++set(CMAKE_CXX_STANDARD_REQUIRED ON)
++set(CMAKE_CUDA_STANDARD 17)
++set(CMAKE_CUDA_STANDARD_REQUIRED ON)
++set(CMAKE_CUDA_ARCHITECTURES 87 CACHE STRING "CUDA architectures (Jetson Orin = 87)")
++if(NOT CMAKE_BUILD_TYPE)
++  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
++endif()
+ message(STATUS "--------------------CMAKE_BUILD_TYPE: ${CMAKE_BUILD_TYPE}--------------------")
+ 
++# Jetson default: the armor detector is TensorRT only. The original OpenVINO sources remain in the
++# tree and can be enabled explicitly on another machine if required.
++option(SP_ENABLE_LEGACY_OPENVINO "Build original OpenVINO armor/classifier backends" OFF)
++option(SP_ENABLE_AUTO_BUFF "Build original OpenVINO auto-buff module" OFF)
++option(SP_ENABLE_OMNIPERCEPTION "Build original OpenVINO omniperception module" OFF)
++
+ find_package(OpenCV REQUIRED)
+ find_package(fmt REQUIRED)
+ find_package(Eigen3 REQUIRED)
+ find_package(spdlog REQUIRED)
+ find_package(yaml-cpp REQUIRED)
+ find_package(nlohmann_json REQUIRED)
+-set(OpenVINO_DIR "/opt/intel/openvino_2024.6.0/runtime/cmake/")
+-find_package(OpenVINO REQUIRED)
++find_package(CUDAToolkit REQUIRED)
++find_package(Threads REQUIRED)
++
++find_path(TENSORRT_INCLUDE_DIR NvInfer.h
++  HINTS /usr/include/aarch64-linux-gnu /usr/include /usr/local/include)
++find_library(TENSORRT_LIBRARY NAMES nvinfer
++  HINTS /usr/lib/aarch64-linux-gnu /usr/lib /usr/local/lib)
++if(NOT TENSORRT_INCLUDE_DIR OR NOT TENSORRT_LIBRARY)
++  message(FATAL_ERROR "TensorRT headers/library missing. Install TensorRT for JetPack before building.")
++endif()
++message(STATUS "TensorRT include: ${TENSORRT_INCLUDE_DIR}")
++message(STATUS "TensorRT library: ${TENSORRT_LIBRARY}")
++
++if(SP_ENABLE_LEGACY_OPENVINO OR SP_ENABLE_AUTO_BUFF OR SP_ENABLE_OMNIPERCEPTION)
++  find_package(OpenVINO REQUIRED)
++endif()
+ 
+ include_directories(${EIGEN3_INCLUDE_DIR})
+ include_directories(${OpenCV_INCLUDE_DIRS})
+ include_directories(${PROJECT_SOURCE_DIR})
+-
++include_directories(${TENSORRT_INCLUDE_DIR})
++include_directories(${CUDAToolkit_INCLUDE_DIRS})
+ 
+ add_subdirectory(tools)
+ add_subdirectory(io)
+ add_subdirectory(tasks/auto_aim)
+-add_subdirectory(tasks/auto_buff)
+-add_subdirectory(tasks/omniperception)
++if(SP_ENABLE_AUTO_BUFF)
++  add_subdirectory(tasks/auto_buff)
++endif()
++if(SP_ENABLE_OMNIPERCEPTION)
++  add_subdirectory(tasks/omniperception)
++endif()
+ 
+-####################src###################
++#################### main executables ###################
+ add_executable(standard src/standard.cpp)
+ add_executable(mt_standard src/mt_standard.cpp)
+ add_executable(standard_mpc src/standard_mpc.cpp)
+ add_executable(auto_aim_debug_mpc src/auto_aim_debug_mpc.cpp)
+ add_executable(mt_auto_aim_debug src/mt_auto_aim_debug.cpp)
+-add_executable(auto_buff_debug src/auto_buff_debug.cpp)
+-add_executable(auto_buff_debug_mpc src/auto_buff_debug_mpc.cpp)
+-add_executable(uav src/uav.cpp)
+-add_executable(uav_debug src/uav_debug.cpp)
+-
+-target_link_libraries(standard ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_buff tools io)
+-target_link_libraries(mt_standard ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_buff tools io)
+-target_link_libraries(standard_mpc ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_buff tools io)
+-target_link_libraries(auto_aim_debug_mpc ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_buff tools io)
+-target_link_libraries(mt_auto_aim_debug ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_buff tools io)
+-target_link_libraries(auto_buff_debug ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_buff tools io ${CERES_LIBRARIES})
+-target_link_libraries(auto_buff_debug_mpc ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_buff tools io ${CERES_LIBRARIES})
+-target_link_libraries(uav ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_buff tools io)
+-target_link_libraries(uav_debug ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+ 
+-##################calibration################
++set(SP_BASE_LIBS ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io Threads::Threads)
++target_link_libraries(standard PRIVATE ${SP_BASE_LIBS})
++target_link_libraries(mt_standard PRIVATE ${SP_BASE_LIBS})
++target_link_libraries(standard_mpc PRIVATE ${SP_BASE_LIBS})
++target_link_libraries(auto_aim_debug_mpc PRIVATE ${SP_BASE_LIBS})
++target_link_libraries(mt_auto_aim_debug PRIVATE ${SP_BASE_LIBS})
++
++if(SP_ENABLE_AUTO_BUFF)
++  target_compile_definitions(mt_standard PRIVATE SP_ENABLE_AUTO_BUFF=1)
++  target_compile_definitions(standard_mpc PRIVATE SP_ENABLE_AUTO_BUFF=1)
++  target_link_libraries(mt_standard PRIVATE auto_buff)
++  target_link_libraries(standard_mpc PRIVATE auto_buff)
++
++  add_executable(auto_buff_debug src/auto_buff_debug.cpp)
++  add_executable(auto_buff_debug_mpc src/auto_buff_debug_mpc.cpp)
++  target_link_libraries(auto_buff_debug PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_buff tools io)
++  target_link_libraries(auto_buff_debug_mpc PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_buff tools io)
++endif()
++
++if(SP_ENABLE_LEGACY_OPENVINO)
++  add_executable(uav_debug src/uav_debug.cpp)
++  target_link_libraries(uav_debug PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
++  if(SP_ENABLE_AUTO_BUFF)
++    add_executable(uav src/uav.cpp)
++    target_link_libraries(uav PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim auto_buff tools io)
++  endif()
++endif()
++
++################## calibration ################
+ add_executable(capture calibration/capture.cpp)
+ add_executable(calibrate_camera calibration/calibrate_camera.cpp)
+ add_executable(calibrate_handeye calibration/calibrate_handeye.cpp)
+ add_executable(calibrate_robotworld_handeye calibration/calibrate_robotworld_handeye.cpp)
+ add_executable(split_video calibration/split_video.cpp)
+ 
+-target_link_libraries(capture ${OpenCV_LIBS} fmt::fmt tools io)
+-target_link_libraries(calibrate_camera ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
+-target_link_libraries(calibrate_handeye ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
+-target_link_libraries(calibrate_robotworld_handeye ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
+-target_link_libraries(split_video ${OpenCV_LIBS} fmt::fmt tools)
++target_link_libraries(capture PRIVATE ${OpenCV_LIBS} fmt::fmt tools io)
++target_link_libraries(calibrate_camera PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
++target_link_libraries(calibrate_handeye PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
++target_link_libraries(calibrate_robotworld_handeye PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools)
++target_link_libraries(split_video PRIVATE ${OpenCV_LIBS} fmt::fmt tools)
+ 
+-##################tests##################
++################## tests ##################
+ add_executable(auto_aim_test tests/auto_aim_test.cpp)
+-add_executable(auto_buff_test tests/auto_buff_test.cpp)
+-add_executable(camera_detect_test tests/camera_detect_test.cpp)
+ add_executable(camera_test tests/camera_test.cpp)
+ add_executable(camera_thread_test tests/camera_thread_test.cpp)
+ add_executable(cboard_test tests/cboard_test.cpp)
+ add_executable(fire_test tests/fire_test.cpp)
+-add_executable(detector_video_test tests/detector_video_test.cpp)
+ add_executable(gimbal_response_test tests/gimbal_response_test.cpp)
+ add_executable(multi_usbcamera_test tests/multi_usbcamera_test.cpp)
+ add_executable(usbcamera_detect_test tests/usbcamera_detect_test.cpp)
+@@ -76,56 +118,71 @@
+ add_executable(handeye_test tests/handeye_test.cpp)
+ add_executable(dm_test tests/dm_test.cpp)
+ add_executable(minimum_vision_system tests/minimum_vision_system.cpp)
+-
+-target_link_libraries(auto_aim_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
+-target_link_libraries(auto_buff_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_buff tools io)
+-target_link_libraries(camera_detect_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools auto_aim io)
+-target_link_libraries(camera_test ${OpenCV_LIBS} fmt::fmt tools io)
+-target_link_libraries(camera_thread_test ${OpenCV_LIBS} fmt::fmt auto_aim tools io)
+-target_link_libraries(cboard_test ${OpenCV_LIBS} fmt::fmt tools io)
+-target_link_libraries(fire_test ${OpenCV_LIBS} fmt::fmt tools io)
+-target_link_libraries(detector_video_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools auto_aim)
+-target_link_libraries(gimbal_response_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+-target_link_libraries(multi_usbcamera_test ${OpenCV_LIBS} fmt::fmt tools io)
+-target_link_libraries(usbcamera_detect_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
+-target_link_libraries(usbcamera_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+-target_link_libraries(handeye_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
+-target_link_libraries(dm_test ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
+-target_link_libraries(minimum_vision_system ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
+-
+ add_executable(gimbal_test tests/gimbal_test.cpp)
+-target_link_libraries(gimbal_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+-
+ add_executable(planner_test tests/planner_test.cpp)
+-target_link_libraries(planner_test ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
+-
+ add_executable(planner_test_offline tests/planner_test_offline.cpp)
+-target_link_libraries(planner_test_offline ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
++add_executable(trt_mapping_test tests/trt_mapping_test.cpp
++  tasks/auto_aim/armor.cpp
++  tasks/auto_aim/tensorrt/detection.cpp
++  tasks/auto_aim/tensorrt/infantry_adapter.cpp)
++add_executable(trt_camera_benchmark tests/trt_camera_benchmark.cpp)
++
++target_link_libraries(auto_aim_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
++target_link_libraries(camera_test PRIVATE ${OpenCV_LIBS} fmt::fmt tools io)
++target_link_libraries(camera_thread_test PRIVATE ${OpenCV_LIBS} fmt::fmt auto_aim tools io)
++target_link_libraries(cboard_test PRIVATE ${OpenCV_LIBS} fmt::fmt tools io)
++target_link_libraries(fire_test PRIVATE ${OpenCV_LIBS} fmt::fmt tools io)
++target_link_libraries(gimbal_response_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
++target_link_libraries(multi_usbcamera_test PRIVATE ${OpenCV_LIBS} fmt::fmt tools io)
++target_link_libraries(usbcamera_detect_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
++target_link_libraries(usbcamera_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
++target_link_libraries(handeye_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
++target_link_libraries(dm_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io)
++target_link_libraries(minimum_vision_system PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools io auto_aim)
++target_link_libraries(gimbal_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
++target_link_libraries(planner_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
++target_link_libraries(planner_test_offline PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
++target_include_directories(trt_mapping_test PRIVATE ${PROJECT_SOURCE_DIR}/tasks/auto_aim/tensorrt ${TENSORRT_INCLUDE_DIR})
++target_link_libraries(trt_mapping_test PRIVATE ${OpenCV_LIBS} Eigen3::Eigen yaml-cpp CUDA::cudart)
++target_link_libraries(trt_camera_benchmark PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim tools io)
++
++if(SP_ENABLE_LEGACY_OPENVINO)
++  add_executable(camera_detect_test tests/camera_detect_test.cpp)
++  add_executable(detector_video_test tests/detector_video_test.cpp)
++  target_link_libraries(camera_detect_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools auto_aim io)
++  target_link_libraries(detector_video_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp tools auto_aim)
++endif()
++
++if(SP_ENABLE_AUTO_BUFF)
++  add_executable(auto_buff_test tests/auto_buff_test.cpp)
++  target_link_libraries(auto_buff_test PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_buff tools io)
++endif()
++
++enable_testing()
++add_test(NAME trt_mapping COMMAND trt_mapping_test)
+ 
+-# 检查 ROS 环境
++################## optional ROS2 sentry ##################
+ find_package(ament_cmake QUIET)
+ find_package(rclcpp QUIET)
+ find_package(std_msgs QUIET)
+ find_package(rosidl_typesupport_cpp QUIET)
+ find_package(sp_msgs QUIET)
+-# 只有在找到 ROS 环境时才会添加 sentry 和 publish_test
+-if(ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FOUND AND rosidl_typesupport_cpp_FOUND AND sp_msgs_FOUND)
+-    # 编译 sentry 和 publish_test
+-    add_executable(sentry src/sentry.cpp)
+-    add_executable(sentry_bp src/sentry_bp.cpp)
+-    add_executable(sentry_debug src/sentry_debug.cpp)
+-    add_executable(sentry_multithread src/sentry_multithread.cpp)
+-    add_executable(publish_test tests/publish_test.cpp)
+-    add_executable(subscribe_test tests/subscribe_test.cpp)
+-    add_executable(topic_loop_test tests/topic_loop_test.cpp)
+-
+-    target_link_libraries(sentry ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim omniperception tools io)
+-    target_link_libraries(sentry_bp ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim omniperception tools io)
+-    target_link_libraries(sentry_debug ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim omniperception tools io)
+-    target_link_libraries(sentry_multithread ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim omniperception tools io)
+-    target_link_libraries(publish_test ${OpenCV_LIBS} fmt::fmt tools io auto_aim)
+-    target_link_libraries(subscribe_test ${OpenCV_LIBS} fmt::fmt tools io)
+-    target_link_libraries(topic_loop_test ${OpenCV_LIBS} fmt::fmt tools io)
++if(SP_ENABLE_OMNIPERCEPTION AND ament_cmake_FOUND AND rclcpp_FOUND AND std_msgs_FOUND AND rosidl_typesupport_cpp_FOUND AND sp_msgs_FOUND)
++  add_executable(sentry src/sentry.cpp)
++  add_executable(sentry_bp src/sentry_bp.cpp)
++  add_executable(sentry_debug src/sentry_debug.cpp)
++  add_executable(sentry_multithread src/sentry_multithread.cpp)
++  add_executable(publish_test tests/publish_test.cpp)
++  add_executable(subscribe_test tests/subscribe_test.cpp)
++  add_executable(topic_loop_test tests/topic_loop_test.cpp)
++
++  target_link_libraries(sentry PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim omniperception tools io)
++  target_link_libraries(sentry_bp PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim omniperception tools io)
++  target_link_libraries(sentry_debug PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim omniperception tools io)
++  target_link_libraries(sentry_multithread PRIVATE ${OpenCV_LIBS} fmt::fmt yaml-cpp auto_aim omniperception tools io)
++  target_link_libraries(publish_test PRIVATE ${OpenCV_LIBS} fmt::fmt tools io auto_aim)
++  target_link_libraries(subscribe_test PRIVATE ${OpenCV_LIBS} fmt::fmt tools io)
++  target_link_libraries(topic_loop_test PRIVATE ${OpenCV_LIBS} fmt::fmt tools io)
+ else()
+-    message(STATUS "ROS2 environment not found, skipping ROS2-related code.")
++  message(STATUS "ROS2/omniperception disabled or unavailable; skipping sentry targets.")
+ endif()
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/README_JETSON_TRT.md /mnt/data/sp_mod/sp_vision_25-main/README_JETSON_TRT.md
+--- /mnt/data/sp_src/sp_vision_25-main/README_JETSON_TRT.md	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/README_JETSON_TRT.md	2026-12-06 10:59:18.730845722 +0000
+@@ -0,0 +1,28 @@
++# Jetson Orin NX 8GB TensorRT version
++
++This package is the original SP Vision 25 project with the **armor-recognition path** replaced by the TensorRT implementation from the provided Infantry project.
++
++Start here:
++
++```bash
++./scripts/check_jetson_env.sh
++./scripts/build_jetson.sh
++cd build && ctest -R trt_mapping --output-on-failure && cd ..
++./build/trt_camera_benchmark configs/jetson_trt_benchmark.yaml
++```
++
++Full original SP auto-aim chain (CAN/CBoard):
++
++```bash
++./build/standard configs/standard3.yaml
++```
++
++Full original SP MPC chain (serial Gimbal):
++
++```bash
++./build/standard_mpc configs/standard3.yaml
++```
++
++Detailed notes: `docs/JETSON_TENSORRT_PORT.md`.
++
++The original OpenVINO source files are retained for reference. They are **not part of the default Jetson armor build**. Auto-buff and omniperception still require their own original models and are disabled by default; the supplied PraySky armor engine cannot replace those models.
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/configs/ascento.yaml /mnt/data/sp_mod/sp_vision_25-main/configs/ascento.yaml
+--- /mnt/data/sp_src/sp_vision_25-main/configs/ascento.yaml	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/configs/ascento.yaml	2026-12-06 10:58:21.526901623 +0000
+@@ -2,7 +2,17 @@
+ enemy_color: "blue"
+ 
+ #####-----神经网络参数-----#####
+-yolo_name: yolov5
++yolo_name: tensorrt
++# Jetson Orin NX TensorRT detector (from Infantry project)
++trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
++trt_min_confidence: 0.25
++recognize_all: true
++trt_model_bgr: false
++trt_profile_gpu: false
++trt_zero_copy_raw: false
++trt_cuda_graph: false
++trt_log_interval: 300
++
+ classify_model: assets/tiny_resnet.onnx
+ yolo11_model_path: assets/yolo11.xml
+ yolov8_model_path: assets/yolov8.xml
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/configs/demo.yaml /mnt/data/sp_mod/sp_vision_25-main/configs/demo.yaml
+--- /mnt/data/sp_src/sp_vision_25-main/configs/demo.yaml	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/configs/demo.yaml	2026-12-06 10:58:21.527015936 +0000
+@@ -2,14 +2,24 @@
+ enemy_color: "blue"
+ 
+ #####-----神经网络参数-----#####
+-yolo_name: yolov5
++yolo_name: tensorrt
++# Jetson Orin NX TensorRT detector (from Infantry project)
++trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
++trt_min_confidence: 0.25
++recognize_all: true
++trt_model_bgr: false
++trt_profile_gpu: false
++trt_zero_copy_raw: false
++trt_cuda_graph: false
++trt_log_interval: 300
++
+ classify_model: assets/tiny_resnet.onnx
+ yolo11_model_path: assets/yolo11.xml
+ yolov8_model_path: assets/yolov8.xml
+ yolov5_model_path: assets/yolov5.xml
+ device: CPU
+ min_confidence: 0.8
+-use_traditional: true
++use_traditional: false
+ 
+ #####-----ROI-----#####
+ roi: 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/configs/example.yaml /mnt/data/sp_mod/sp_vision_25-main/configs/example.yaml
+--- /mnt/data/sp_src/sp_vision_25-main/configs/example.yaml	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/configs/example.yaml	2026-12-06 10:58:21.526865379 +0000
+@@ -3,14 +3,24 @@
+ 
+ 
+ #####-----神经网络参数-----#####
+-yolo_name: yolov5
++yolo_name: tensorrt
++# Jetson Orin NX TensorRT detector (from Infantry project)
++trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
++trt_min_confidence: 0.25
++recognize_all: true
++trt_model_bgr: false
++trt_profile_gpu: false
++trt_zero_copy_raw: false
++trt_cuda_graph: false
++trt_log_interval: 300
++
+ classify_model: assets/tiny_resnet.onnx
+ yolo11_model_path: assets/yolo11.xml
+ yolov8_model_path: assets/yolov8.xml
+ yolov5_model_path: assets/yolov5.xml
+ device: CPU
+ min_confidence: 0.8
+-use_traditional: true
++use_traditional: false
+ 
+ #####-----ROI-----#####
+ roi: 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/configs/jetson_trt_benchmark.yaml /mnt/data/sp_mod/sp_vision_25-main/configs/jetson_trt_benchmark.yaml
+--- /mnt/data/sp_src/sp_vision_25-main/configs/jetson_trt_benchmark.yaml	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/configs/jetson_trt_benchmark.yaml	2026-12-06 10:58:21.526593508 +0000
+@@ -0,0 +1,20 @@
++# Jetson Orin NX 8GB: camera + Infantry TensorRT detector throughput test only.
++# This file is NOT for PnP/control because it intentionally does not contain calibration/control data.
++yolo_name: tensorrt
++trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
++trt_min_confidence: 0.25
++recognize_all: true
++trt_model_bgr: false
++trt_profile_gpu: false
++trt_zero_copy_raw: false
++trt_cuda_graph: false
++trt_log_interval: 300
++use_roi: false
++
++camera_name: hikrobot
++camera_width: 1280
++camera_height: 960
++disable_camera_fps_limit: true
++exposure_ms: 4.0
++gain: 16.9
++vid_pid: "2bdf:0001"
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/configs/mvs.yaml /mnt/data/sp_mod/sp_vision_25-main/configs/mvs.yaml
+--- /mnt/data/sp_src/sp_vision_25-main/configs/mvs.yaml	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/configs/mvs.yaml	2026-12-06 10:58:21.526777666 +0000
+@@ -3,14 +3,24 @@
+ 
+ 
+ #####-----神经网络参数-----#####
+-yolo_name: yolov5
++yolo_name: tensorrt
++# Jetson Orin NX TensorRT detector (from Infantry project)
++trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
++trt_min_confidence: 0.25
++recognize_all: true
++trt_model_bgr: false
++trt_profile_gpu: false
++trt_zero_copy_raw: false
++trt_cuda_graph: false
++trt_log_interval: 300
++
+ classify_model: assets/tiny_resnet.onnx
+ yolo11_model_path: assets/yolo11.xml
+ yolov8_model_path: assets/yolov8.xml
+ yolov5_model_path: assets/yolov5.xml
+ device: GPU
+ min_confidence: 0.8
+-use_traditional: true
++use_traditional: false
+ 
+ #####-----ROI-----#####
+ roi: 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/configs/sentry.yaml /mnt/data/sp_mod/sp_vision_25-main/configs/sentry.yaml
+--- /mnt/data/sp_src/sp_vision_25-main/configs/sentry.yaml	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/configs/sentry.yaml	2026-12-06 10:58:21.526817577 +0000
+@@ -3,14 +3,24 @@
+ 
+ 
+ #####-----神经网络参数-----#####
+-yolo_name: yolov5
++yolo_name: tensorrt
++# Jetson Orin NX TensorRT detector (from Infantry project)
++trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
++trt_min_confidence: 0.25
++recognize_all: true
++trt_model_bgr: false
++trt_profile_gpu: false
++trt_zero_copy_raw: false
++trt_cuda_graph: false
++trt_log_interval: 300
++
+ classify_model: assets/tiny_resnet.onnx
+ yolo11_model_path: assets/yolo11.xml
+ yolov8_model_path: assets/yolov8.xml
+ yolov5_model_path: assets/yolov5.xml
+ device: GPU
+ min_confidence: 0.8
+-use_traditional: true
++use_traditional: false
+ 
+ #####-----ROI-----#####
+ roi: 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/configs/standard3.yaml /mnt/data/sp_mod/sp_vision_25-main/configs/standard3.yaml
+--- /mnt/data/sp_src/sp_vision_25-main/configs/standard3.yaml	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/configs/standard3.yaml	2026-12-06 10:58:21.526723434 +0000
+@@ -2,14 +2,24 @@
+ # enemy_color: "blue"
+ 
+ #####-----神经网络参数-----#####
+-yolo_name: yolov5
++yolo_name: tensorrt
++# Jetson Orin NX TensorRT detector (from Infantry project)
++trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
++trt_min_confidence: 0.25
++recognize_all: true
++trt_model_bgr: false
++trt_profile_gpu: false
++trt_zero_copy_raw: false
++trt_cuda_graph: false
++trt_log_interval: 300
++
+ classify_model: assets/tiny_resnet.onnx
+ yolo11_model_path: assets/yolo11.xml
+ yolov8_model_path: assets/yolov8.xml
+ yolov5_model_path: assets/yolov5.xml
+ device: GPU
+ min_confidence: 0.8
+-use_traditional: true
++use_traditional: false
+ 
+ #####-----ROI-----#####
+ roi: 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/configs/standard4.yaml /mnt/data/sp_mod/sp_vision_25-main/configs/standard4.yaml
+--- /mnt/data/sp_src/sp_vision_25-main/configs/standard4.yaml	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/configs/standard4.yaml	2026-12-06 10:58:21.526949065 +0000
+@@ -2,14 +2,24 @@
+ # enemy_color: "blue"
+ 
+ #####-----神经网络参数-----#####
+-yolo_name: yolov5
++yolo_name: tensorrt
++# Jetson Orin NX TensorRT detector (from Infantry project)
++trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
++trt_min_confidence: 0.25
++recognize_all: true
++trt_model_bgr: false
++trt_profile_gpu: false
++trt_zero_copy_raw: false
++trt_cuda_graph: false
++trt_log_interval: 300
++
+ classify_model: assets/tiny_resnet.onnx
+ yolo11_model_path: assets/yolo11.xml
+ yolov8_model_path: assets/yolov8.xml
+ yolov5_model_path: assets/yolov5.xml
+ device: GPU
+ min_confidence: 0.8
+-use_traditional: true
++use_traditional: false
+ 
+ #####-----ROI-----#####
+ roi: 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/configs/uav.yaml /mnt/data/sp_mod/sp_vision_25-main/configs/uav.yaml
+--- /mnt/data/sp_src/sp_vision_25-main/configs/uav.yaml	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/configs/uav.yaml	2026-12-06 10:58:21.526982766 +0000
+@@ -3,14 +3,24 @@
+ 
+ 
+ #####-----神经网络参数-----#####
+-yolo_name: yolov5
++yolo_name: tensorrt
++# Jetson Orin NX TensorRT detector (from Infantry project)
++trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
++trt_min_confidence: 0.25
++recognize_all: true
++trt_model_bgr: false
++trt_profile_gpu: false
++trt_zero_copy_raw: false
++trt_cuda_graph: false
++trt_log_interval: 300
++
+ classify_model: assets/tiny_resnet.onnx
+ yolo11_model_path: assets/yolo11.xml
+ yolov8_model_path: assets/yolov8.xml
+ yolov5_model_path: assets/yolov5.xml
+ device: CPU
+ min_confidence: 0.8
+-use_traditional: true
++use_traditional: false
+ 
+ #####-----ROI-----#####
+ roi: 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/docs/JETSON_TENSORRT_PORT.md /mnt/data/sp_mod/sp_vision_25-main/docs/JETSON_TENSORRT_PORT.md
+--- /mnt/data/sp_src/sp_vision_25-main/docs/JETSON_TENSORRT_PORT.md	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/docs/JETSON_TENSORRT_PORT.md	2026-12-06 10:58:21.696388510 +0000
+@@ -0,0 +1,115 @@
++# SP Vision 25 -> Jetson Orin NX 8GB TensorRT port
++
++## What changed
++
++The SP auto-aim pipeline remains:
++
++`Camera -> YOLO -> Armor -> Solver(PnP) -> Tracker/EKF -> Aimer or Planner(MPC) -> original SP board/gimbal I/O`
++
++Only the armor recognition backend was replaced. `YOLOTRT` uses the TensorRT/CUDA path copied from the provided Infantry project and the exact engine:
++
++`assets/praysky_coord_noe2e_0331_640x640_fp16.engine`
++
++The engine is checked as `[1,3,640,640] -> [1,30,18]`. Centered 114 letterbox, BGR->RGB, CHW normalization, model output decoding and the Infantry-to-SP Armor adapter are preserved from the provided Infantry code.
++
++The original SP OpenVINO source files are still present, but Jetson builds do not compile them unless explicitly enabled.
++
++## Jetson build
++
++From the project root:
++
++```bash
++./scripts/check_jetson_env.sh
++./scripts/build_jetson.sh
++```
++
++The default build options are:
++
++```text
++SP_ENABLE_LEGACY_OPENVINO=OFF
++SP_ENABLE_AUTO_BUFF=OFF
++SP_ENABLE_OMNIPERCEPTION=OFF
++CMAKE_CUDA_ARCHITECTURES=87
++```
++
++This keeps the armor auto-aim/Tracker/Aimer/MPC path free of OpenVINO on Jetson. The original buff and omniperception code is retained in the repository but disabled because those modules still use separate OpenVINO models and cannot be replaced by the supplied armor engine.
++
++## First test: mapping/unit test
++
++```bash
++cd build
++ctest -R trt_mapping --output-on-failure
++```
++
++This checks all 12 PraySky classes, all four colors, the class/type mapping, PnP corner ordering and letterbox coordinate restoration.
++
++## Second test: camera + TensorRT throughput only
++
++Use the dedicated 1280x960 benchmark config. It does not require STM32/CAN and does not run PnP/control:
++
++```bash
++./build/trt_camera_benchmark configs/jetson_trt_benchmark.yaml
++```
++
++It prints a two-second window FPS and average FPS. This is the closest SP-side comparison to the provided Infantry detector benchmark.
++
++## Full SP standard path
++
++`configs/standard3.yaml` and `configs/standard4.yaml` now select `yolo_name: tensorrt` while retaining the original SP calibration, Tracker, Aimer and CAN configuration.
++
++```bash
++sudo ip link set can0 up type can bitrate <YOUR_BITRATE>
++./build/standard configs/standard3.yaml
++```
++
++Use the same CAN setup your original SP code requires. The program still receives the original SP IMU/board data and sends the original SP `Command` through `CBoard`.
++
++## Full SP MPC path
++
++```bash
++./build/standard_mpc configs/standard3.yaml
++```
++
++This keeps the original `Gimbal -> Solver -> Tracker -> Planner -> Gimbal::send()` path. The original auto-buff branch is compiled only when `SP_ENABLE_AUTO_BUFF=ON`.
++
++## Camera changes
++
++The SP HikRobot driver no longer forces 150 FPS and no longer sleeps 1 ms before every `MV_CC_GetImageBuffer`. Its one-frame queue now keeps the newest frame. Bayer conversion is explicitly to OpenCV BGR because the TensorRT preprocessor performs BGR->RGB itself.
++
++Optional YAML keys:
++
++```yaml
++camera_width: 1280
++camera_height: 960
++disable_camera_fps_limit: true
++```
++
++Do not change camera resolution in a full PnP/control config unless the camera intrinsics match that exact resolution.
++
++## TensorRT YAML keys
++
++```yaml
++yolo_name: tensorrt
++trt_engine_path: assets/praysky_coord_noe2e_0331_640x640_fp16.engine
++trt_min_confidence: 0.25
++recognize_all: true
++trt_model_bgr: false
++trt_profile_gpu: false
++trt_zero_copy_raw: false
++trt_cuda_graph: false
++trt_log_interval: 300
++```
++
++`recognize_all: true` lets the model adapter pass every valid class/color. The original SP `Tracker` still filters `enemy_color` exactly as before.
++
++## Important validation order
++
++1. Build and run `trt_mapping_test`.
++2. Run `trt_camera_benchmark` and confirm camera/detector FPS.
++3. Run `auto_aim_test` or `auto_aim_debug_mpc` with recorded/controlled data to inspect PnP and reprojection.
++4. Confirm the camera intrinsics and hand-eye calibration match the active camera resolution.
++5. Only then run `standard` or `standard_mpc` with the board/gimbal connected.
++
++## Engine compatibility
++
++The supplied `.engine` is copied byte-for-byte from the Infantry project. If TensorRT reports `Incompatible engine`, rebuild the engine from the original ONNX using the TensorRT version installed on that Jetson. The supplied archive does not contain the original PraySky ONNX, so this package cannot regenerate that specific engine by itself.
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/io/camera.cpp /mnt/data/sp_mod/sp_vision_25-main/io/camera.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/io/camera.cpp	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/io/camera.cpp	2026-12-06 10:57:43.544128462 +0000
+@@ -23,7 +23,12 @@
+   else if (camera_name == "hikrobot") {
+     auto gain = tools::read<double>(yaml, "gain");
+     auto vid_pid = tools::read<std::string>(yaml, "vid_pid");
+-    camera_ = std::make_unique<HikRobot>(exposure_ms, gain, vid_pid);
++    const int width = yaml["camera_width"] ? yaml["camera_width"].as<int>() : -1;
++    const int height = yaml["camera_height"] ? yaml["camera_height"].as<int>() : -1;
++    const bool disable_fps_limit =
++      yaml["disable_camera_fps_limit"] ? yaml["disable_camera_fps_limit"].as<bool>() : true;
++    camera_ = std::make_unique<HikRobot>(
++      exposure_ms, gain, vid_pid, width, height, disable_fps_limit);
+   }
+ 
+   else {
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/io/hikrobot/hikrobot.cpp /mnt/data/sp_mod/sp_vision_25-main/io/hikrobot/hikrobot.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/io/hikrobot/hikrobot.cpp	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/io/hikrobot/hikrobot.cpp	2026-12-06 11:00:53.241520937 +0000
+@@ -8,8 +8,21 @@
+ 
+ namespace io
+ {
+-HikRobot::HikRobot(double exposure_ms, double gain, const std::string & vid_pid)
+-: exposure_us_(exposure_ms * 1e3), gain_(gain), queue_(1), daemon_quit_(false), vid_(-1), pid_(-1)
++HikRobot::HikRobot(
++  double exposure_ms, double gain, const std::string & vid_pid, int width, int height,
++  bool disable_fps_limit)
++: exposure_us_(exposure_ms * 1e3),
++  gain_(gain),
++  width_(width),
++  height_(height),
++  disable_fps_limit_(disable_fps_limit),
++  daemon_quit_(false),
++  handle_(nullptr),
++  capturing_(false),
++  capture_quit_(false),
++  queue_(1),
++  vid_(-1),
++  pid_(-1)
+ {
+   set_vid_pid(vid_pid);
+   if (libusb_init(NULL)) tools::logger()->warn("Unable to init libusb!");
+@@ -87,7 +100,21 @@
+   set_enum_value("GainAuto", MV_GAIN_MODE_OFF);
+   set_float_value("ExposureTime", exposure_us_);
+   set_float_value("Gain", gain_);
+-  MV_CC_SetFrameRate(handle_, 150);
++
++  if (width_ > 0) {
++    ret = MV_CC_SetIntValueEx(handle_, "Width", static_cast<unsigned int>(width_));
++    if (ret != MV_OK) tools::logger()->warn("Set Width={} failed: {:#x}", width_, ret);
++  }
++  if (height_ > 0) {
++    ret = MV_CC_SetIntValueEx(handle_, "Height", static_cast<unsigned int>(height_));
++    if (ret != MV_OK) tools::logger()->warn("Set Height={} failed: {:#x}", height_, ret);
++  }
++  if (disable_fps_limit_) {
++    ret = MV_CC_SetBoolValue(handle_, "AcquisitionFrameRateEnable", false);
++    if (ret != MV_OK) {
++      tools::logger()->warn("Disable AcquisitionFrameRate limit failed: {:#x}", ret);
++    }
++  }
+ 
+   ret = MV_CC_StartGrabbing(handle_);
+   if (ret != MV_OK) {
+@@ -104,8 +131,6 @@
+     MV_CC_PIXEL_CONVERT_PARAM cvt_param;
+ 
+     while (!capture_quit_) {
+-      std::this_thread::sleep_for(1ms);
+-
+       unsigned int ret;
+       unsigned int nMsec = 100;
+ 
+@@ -134,10 +159,10 @@
+       auto pixel_type = frame_info.enPixelType;
+       cv::Mat dst_image;
+       const static std::unordered_map<MvGvspPixelType, cv::ColorConversionCodes> type_map = {
+-        {PixelType_Gvsp_BayerGR8, cv::COLOR_BayerGR2RGB},
+-        {PixelType_Gvsp_BayerRG8, cv::COLOR_BayerRG2RGB},
+-        {PixelType_Gvsp_BayerGB8, cv::COLOR_BayerGB2RGB},
+-        {PixelType_Gvsp_BayerBG8, cv::COLOR_BayerBG2RGB}};
++        {PixelType_Gvsp_BayerGR8, cv::COLOR_BayerGRBG2BGR},
++        {PixelType_Gvsp_BayerRG8, cv::COLOR_BayerRGGB2BGR},
++        {PixelType_Gvsp_BayerGB8, cv::COLOR_BayerGBRG2BGR},
++        {PixelType_Gvsp_BayerBG8, cv::COLOR_BayerBGGR2BGR}};
+       cv::cvtColor(img, dst_image, type_map.at(pixel_type));
+       img = dst_image;
+ 
+@@ -160,25 +185,19 @@
+   capture_quit_ = true;
+   if (capture_thread_.joinable()) capture_thread_.join();
+ 
++  if (handle_ == nullptr) return;
++
+   unsigned int ret;
+ 
+   ret = MV_CC_StopGrabbing(handle_);
+-  if (ret != MV_OK) {
+-    tools::logger()->warn("MV_CC_StopGrabbing failed: {:#x}", ret);
+-    return;
+-  }
++  if (ret != MV_OK) tools::logger()->warn("MV_CC_StopGrabbing failed: {:#x}", ret);
+ 
+   ret = MV_CC_CloseDevice(handle_);
+-  if (ret != MV_OK) {
+-    tools::logger()->warn("MV_CC_CloseDevice failed: {:#x}", ret);
+-    return;
+-  }
++  if (ret != MV_OK) tools::logger()->warn("MV_CC_CloseDevice failed: {:#x}", ret);
+ 
+   ret = MV_CC_DestroyHandle(handle_);
+-  if (ret != MV_OK) {
+-    tools::logger()->warn("MV_CC_DestroyHandle failed: {:#x}", ret);
+-    return;
+-  }
++  if (ret != MV_OK) tools::logger()->warn("MV_CC_DestroyHandle failed: {:#x}", ret);
++  handle_ = nullptr;
+ }
+ 
+ void HikRobot::set_float_value(const std::string & name, double value)
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/io/hikrobot/hikrobot.hpp /mnt/data/sp_mod/sp_vision_25-main/io/hikrobot/hikrobot.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/io/hikrobot/hikrobot.hpp	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/io/hikrobot/hikrobot.hpp	2026-12-06 10:57:43.543479392 +0000
+@@ -16,7 +16,7 @@
+ class HikRobot : public CameraBase
+ {
+ public:
+-  HikRobot(double exposure_ms, double gain, const std::string & vid_pid);
++  HikRobot(double exposure_ms, double gain, const std::string & vid_pid, int width = -1, int height = -1, bool disable_fps_limit = true);
+   ~HikRobot() override;
+   void read(cv::Mat & img, std::chrono::steady_clock::time_point & timestamp) override;
+ 
+@@ -29,6 +29,9 @@
+ 
+   double exposure_us_;
+   double gain_;
++  int width_;
++  int height_;
++  bool disable_fps_limit_;
+ 
+   std::thread daemon_thread_;
+   std::atomic<bool> daemon_quit_;
+@@ -37,7 +40,7 @@
+   std::thread capture_thread_;
+   std::atomic<bool> capturing_;
+   std::atomic<bool> capture_quit_;
+-  tools::ThreadSafeQueue<CameraData> queue_;
++  tools::ThreadSafeQueue<CameraData, true> queue_;
+ 
+   int vid_, pid_;
+ 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/scripts/build_jetson.sh /mnt/data/sp_mod/sp_vision_25-main/scripts/build_jetson.sh
+--- /mnt/data/sp_src/sp_vision_25-main/scripts/build_jetson.sh	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/scripts/build_jetson.sh	2026-12-06 10:57:01.071260196 +0000
+@@ -0,0 +1,13 @@
++#!/usr/bin/env bash
++set -euo pipefail
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++cd "$ROOT"
++rm -rf build
++cmake -S . -B build \
++  -DCMAKE_BUILD_TYPE=Release \
++  -DCMAKE_CUDA_ARCHITECTURES=87 \
++  -DSP_ENABLE_LEGACY_OPENVINO=OFF \
++  -DSP_ENABLE_AUTO_BUFF=OFF \
++  -DSP_ENABLE_OMNIPERCEPTION=OFF
++cmake --build build -j"$(nproc)"
++echo "Build complete: $ROOT/build"
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/scripts/check_jetson_env.sh /mnt/data/sp_mod/sp_vision_25-main/scripts/check_jetson_env.sh
+--- /mnt/data/sp_src/sp_vision_25-main/scripts/check_jetson_env.sh	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/scripts/check_jetson_env.sh	2026-12-06 10:57:01.073689073 +0000
+@@ -0,0 +1,15 @@
++#!/usr/bin/env bash
++set -u
++printf '=== platform ===\n'
++uname -a
++printf '\n=== CUDA ===\n'
++nvcc --version 2>/dev/null || true
++printf '\n=== TensorRT ===\n'
++dpkg -l 2>/dev/null | grep -E 'nvinfer|tensorrt' || true
++ls -l /usr/include/aarch64-linux-gnu/NvInfer.h /usr/lib/aarch64-linux-gnu/libnvinfer.so* 2>/dev/null || true
++printf '\n=== MVS ===\n'
++ls -l /opt/MVS/lib/aarch64/libMvCameraControl.so* 2>/dev/null || true
++printf '\n=== engine ===\n'
++ls -lh assets/praysky_coord_noe2e_0331_640x640_fp16.engine 2>/dev/null || true
++printf '\n=== power ===\n'
++nvpmodel -q 2>/dev/null || true
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/src/mt_standard.cpp /mnt/data/sp_mod/sp_vision_25-main/src/mt_standard.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/src/mt_standard.cpp	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/src/mt_standard.cpp	2026-12-06 10:56:32.016932271 +0000
+@@ -10,11 +10,13 @@
+ #include "tasks/auto_aim/shooter.hpp"
+ #include "tasks/auto_aim/solver.hpp"
+ #include "tasks/auto_aim/tracker.hpp"
++#ifdef SP_ENABLE_AUTO_BUFF
+ #include "tasks/auto_buff/buff_aimer.hpp"
+ #include "tasks/auto_buff/buff_detector.hpp"
+ #include "tasks/auto_buff/buff_solver.hpp"
+ #include "tasks/auto_buff/buff_target.hpp"
+ #include "tasks/auto_buff/buff_type.hpp"
++#endif
+ #include "tools/exiter.hpp"
+ #include "tools/img_tools.hpp"
+ #include "tools/logger.hpp"
+@@ -50,11 +52,13 @@
+   auto_aim::Aimer aimer(config_path);
+   auto_aim::Shooter shooter(config_path);
+ 
++#ifdef SP_ENABLE_AUTO_BUFF
+   auto_buff::Buff_Detector buff_detector(config_path);
+   auto_buff::Solver buff_solver(config_path);
+   auto_buff::SmallTarget buff_small_target;
+   auto_buff::BigTarget buff_big_target;
+   auto_buff::Aimer buff_aimer(config_path);
++#endif
+ 
+   auto_aim::multithread::CommandGener commandgener(shooter, aimer, cboard, plotter);
+ 
+@@ -99,6 +103,7 @@
+ 
+     }
+ 
++#ifdef SP_ENABLE_AUTO_BUFF
+     /// 打符
+     else if (mode.load() == io::Mode::small_buff || mode.load() == io::Mode::big_buff) {
+       cv::Mat img;
+@@ -128,7 +133,9 @@
+       }
+       cboard.send(buff_command);
+ 
+-    } else
++    }
++#endif
++    else
+       continue;
+   }
+ 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/src/standard_mpc.cpp /mnt/data/sp_mod/sp_vision_25-main/src/standard_mpc.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/src/standard_mpc.cpp	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/src/standard_mpc.cpp	2026-12-06 10:57:34.833878210 +0000
+@@ -10,11 +10,13 @@
+ #include "tasks/auto_aim/shooter.hpp"
+ #include "tasks/auto_aim/solver.hpp"
+ #include "tasks/auto_aim/tracker.hpp"
++#ifdef SP_ENABLE_AUTO_BUFF
+ #include "tasks/auto_buff/buff_aimer.hpp"
+ #include "tasks/auto_buff/buff_detector.hpp"
+ #include "tasks/auto_buff/buff_solver.hpp"
+ #include "tasks/auto_buff/buff_target.hpp"
+ #include "tasks/auto_buff/buff_type.hpp"
++#endif
+ #include "tools/exiter.hpp"
+ #include "tools/img_tools.hpp"
+ #include "tools/logger.hpp"
+@@ -44,7 +46,7 @@
+   io::Gimbal gimbal(config_path);
+   io::Camera camera(config_path);
+ 
+-  auto_aim::YOLO yolo(config_path, true);
++  auto_aim::YOLO yolo(config_path, false);
+   auto_aim::Solver solver(config_path);
+   auto_aim::Tracker tracker(config_path, solver);
+   auto_aim::Planner planner(config_path);
+@@ -52,11 +54,13 @@
+   tools::ThreadSafeQueue<std::optional<auto_aim::Target>, true> target_queue(1);
+   target_queue.push(std::nullopt);
+ 
++#ifdef SP_ENABLE_AUTO_BUFF
+   auto_buff::Buff_Detector buff_detector(config_path);
+   auto_buff::Solver buff_solver(config_path);
+   auto_buff::SmallTarget buff_small_target;
+   auto_buff::BigTarget buff_big_target;
+   auto_buff::Aimer buff_aimer(config_path);
++#endif
+ 
+   cv::Mat img;
+   Eigen::Quaterniond q;
+@@ -111,6 +115,7 @@
+         target_queue.push(std::nullopt);
+     }
+ 
++#ifdef SP_ENABLE_AUTO_BUFF
+     /// 打符
+     else if (mode.load() == io::GimbalMode::SMALL_BUFF || mode.load() == io::GimbalMode::BIG_BUFF) {
+       buff_solver.set_R_gimbal2world(q);
+@@ -133,7 +138,9 @@
+         buff_plan.control, buff_plan.fire, buff_plan.yaw, buff_plan.yaw_vel, buff_plan.yaw_acc,
+         buff_plan.pitch, buff_plan.pitch_vel, buff_plan.pitch_acc);
+ 
+-    } else
++    }
++#endif
++    else
+       gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
+   }
+ 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/CMakeLists.txt /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/CMakeLists.txt
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/CMakeLists.txt	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/CMakeLists.txt	2026-12-06 11:01:01.654438061 +0000
+@@ -1,15 +1,9 @@
+-cmake_minimum_required(VERSION 3.16)
+-
+-set(OpenVINO_DIR "/opt/intel/openvino_2024.6.0/runtime/cmake")
+-
+-find_package(OpenVINO REQUIRED COMPONENTS Runtime)
++cmake_minimum_required(VERSION 3.18)
+ 
+ add_subdirectory(planner/tinympc)
+ 
+-add_library(auto_aim OBJECT 
++set(AUTO_AIM_SOURCES
+     armor.cpp
+-    classifier.cpp 
+-    detector.cpp
+     solver.cpp
+     aimer.cpp
+     target.cpp
+@@ -17,12 +11,50 @@
+     voter.cpp
+     shooter.cpp
+     yolo.cpp
+-    yolos/yolov5.cpp
+-    yolos/yolov8.cpp
+-    yolos/yolo11.cpp
++    yolos/yolo_trt.cpp
++    tensorrt/frames.cpp
++    tensorrt/preprocess.cpp
++    tensorrt/trt_runner.cpp
++    tensorrt/detection.cpp
++    tensorrt/infantry_adapter.cpp
++    tensorrt/gpu_letterbox.cu
+     multithread/commandgener.cpp
+     multithread/mt_detector.cpp
+     planner/planner.cpp
+ )
+ 
+-target_link_libraries(auto_aim io openvino::runtime tinympcstatic)
+\ No newline at end of file
++if(SP_ENABLE_LEGACY_OPENVINO)
++  find_package(OpenVINO REQUIRED COMPONENTS Runtime)
++  list(APPEND AUTO_AIM_SOURCES
++      classifier.cpp
++      detector.cpp
++      yolos/yolov5.cpp
++      yolos/yolov8.cpp
++      yolos/yolo11.cpp)
++endif()
++
++add_library(auto_aim OBJECT ${AUTO_AIM_SOURCES})
++
++target_include_directories(auto_aim PUBLIC
++  ${PROJECT_SOURCE_DIR}
++  ${TENSORRT_INCLUDE_DIR}
++  ${CUDAToolkit_INCLUDE_DIRS}
++  ${CMAKE_CURRENT_SOURCE_DIR}/tensorrt)
++
++target_compile_options(auto_aim PRIVATE
++  $<$<COMPILE_LANGUAGE:CXX>:-O3>
++  $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
++
++target_link_libraries(auto_aim PUBLIC
++  io
++  tinympcstatic
++  ${OpenCV_LIBS}
++  fmt::fmt
++  yaml-cpp
++  CUDA::cudart
++  ${TENSORRT_LIBRARY})
++
++if(SP_ENABLE_LEGACY_OPENVINO)
++  target_compile_definitions(auto_aim PUBLIC SP_ENABLE_LEGACY_OPENVINO=1)
++  target_link_libraries(auto_aim PUBLIC openvino::runtime)
++endif()
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/multithread/mt_detector.cpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/multithread/mt_detector.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/multithread/mt_detector.cpp	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/multithread/mt_detector.cpp	2026-12-06 10:58:59.487211989 +0000
+@@ -1,6 +1,6 @@
+ #include "mt_detector.hpp"
+ 
+-#include <yaml-cpp/yaml.h>
++#include <utility>
+ 
+ namespace auto_aim
+ {
+@@ -8,95 +8,29 @@
+ {
+ 
+ MultiThreadDetector::MultiThreadDetector(const std::string & config_path, bool debug)
+-: yolo_(config_path, debug)
++: yolo_(config_path, false), debug_(debug)
+ {
+-  auto yaml = YAML::LoadFile(config_path);
+-  auto yolo_name = yaml["yolo_name"].as<std::string>();
+-  auto model_path = yaml[yolo_name + "_model_path"].as<std::string>();
+-  device_ = yaml["device"].as<std::string>();
+-
+-  auto model = core_.read_model(model_path);
+-  ov::preprocess::PrePostProcessor ppp(model);
+-  auto & input = ppp.input();
+-
+-  input.tensor()
+-    .set_element_type(ov::element::u8)
+-    .set_shape({1, 640, 640, 3})  // TODO
+-    .set_layout("NHWC")
+-    .set_color_format(ov::preprocess::ColorFormat::BGR);
+-
+-  input.model().set_layout("NCHW");
+-
+-  input.preprocess()
+-    .convert_element_type(ov::element::f32)
+-    .convert_color(ov::preprocess::ColorFormat::RGB)
+-    // .resize(ov::preprocess::ResizeAlgorithm::RESIZE_LINEAR)
+-    .scale(255.0);
+-
+-  model = ppp.build();
+-  compiled_model_ = core_.compile_model(
+-    model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::THROUGHPUT));
+-
+-  tools::logger()->info("[MultiThreadDetector] initialized !");
++  tools::logger()->info("[MultiThreadDetector] TensorRT backend initialized");
+ }
+ 
+ void MultiThreadDetector::push(cv::Mat img, std::chrono::steady_clock::time_point t)
+ {
+-  auto x_scale = static_cast<double>(640) / img.rows;
+-  auto y_scale = static_cast<double>(640) / img.cols;
+-  auto scale = std::min(x_scale, y_scale);
+-  auto h = static_cast<int>(img.rows * scale);
+-  auto w = static_cast<int>(img.cols * scale);
+-
+-  // preproces
+-  auto input = cv::Mat(640, 640, CV_8UC3, cv::Scalar(0, 0, 0));
+-  auto roi = cv::Rect(0, 0, w, h);
+-  cv::resize(img, input(roi), {w, h});
+-
+-  auto input_port = compiled_model_.input();
+-  auto infer_request = compiled_model_.create_infer_request();
+-  ov::Tensor input_tensor(ov::element::u8, {1, 640, 640, 3}, input.data);
+-
+-  infer_request.set_input_tensor(input_tensor);
+-  infer_request.start_async();
+-  queue_.push({img.clone(), t, std::move(infer_request)});
++  auto armors = yolo_.detect(img);
++  queue_.push(Result{std::move(img), std::move(armors), t});
+ }
+ 
+ std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> MultiThreadDetector::pop()
+ {
+-  auto [img, t, infer_request] = queue_.pop();
+-  infer_request.wait();
+-
+-  // postprocess
+-  auto output_tensor = infer_request.get_output_tensor();
+-  auto output_shape = output_tensor.get_shape();
+-  cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
+-  auto x_scale = static_cast<double>(640) / img.rows;
+-  auto y_scale = static_cast<double>(640) / img.cols;
+-  auto scale = std::min(x_scale, y_scale);
+-  auto armors = yolo_.postprocess(scale, output, img, 0);  //暂不支持ROI
+-
+-  return {std::move(armors), t};
++  auto result = queue_.pop();
++  return {std::move(result.armors), result.t};
+ }
+ 
+ std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point>
+ MultiThreadDetector::debug_pop()
+ {
+-  auto [img, t, infer_request] = queue_.pop();
+-  infer_request.wait();
+-
+-  // postprocess
+-  auto output_tensor = infer_request.get_output_tensor();
+-  auto output_shape = output_tensor.get_shape();
+-  cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
+-  auto x_scale = static_cast<double>(640) / img.rows;
+-  auto y_scale = static_cast<double>(640) / img.cols;
+-  auto scale = std::min(x_scale, y_scale);
+-  auto armors = yolo_.postprocess(scale, output, img, 0);  //暂不支持ROI
+-
+-  return {img, std::move(armors), t};
++  auto result = queue_.pop();
++  return {std::move(result.img), std::move(result.armors), result.t};
+ }
+ 
+ }  // namespace multithread
+-
+ }  // namespace auto_aim
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/multithread/mt_detector.hpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/multithread/mt_detector.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/multithread/mt_detector.hpp	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/multithread/mt_detector.hpp	2026-12-06 10:55:50.026157049 +0000
+@@ -2,11 +2,12 @@
+ #define AUTO_AIM__MT_DETECTOR_HPP
+ 
+ #include <chrono>
++#include <list>
+ #include <opencv2/opencv.hpp>
+-#include <openvino/openvino.hpp>
+ #include <tuple>
+ 
+-#include "tasks/auto_aim/yolos/yolov5.hpp"
++#include "tasks/auto_aim/armor.hpp"
++#include "tasks/auto_aim/yolo.hpp"
+ #include "tools/logger.hpp"
+ #include "tools/thread_safe_queue.hpp"
+ 
+@@ -20,25 +21,31 @@
+ public:
+   MultiThreadDetector(const std::string & config_path, bool debug = false);
+ 
++  // This function is intentionally synchronous. The existing SP mt_* executables already call
++  // push() from their dedicated camera/detection thread, so TensorRT runs off the control thread.
+   void push(cv::Mat img, std::chrono::steady_clock::time_point t);
+ 
+-  std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> pop();  //暂时不支持yolov8
++  std::tuple<std::list<Armor>, std::chrono::steady_clock::time_point> pop();
+ 
+   std::tuple<cv::Mat, std::list<Armor>, std::chrono::steady_clock::time_point> debug_pop();
+ 
+ private:
+-  ov::Core core_;
+-  ov::CompiledModel compiled_model_;
+-  std::string device_;
++  struct Result
++  {
++    cv::Mat img;
++    std::list<Armor> armors;
++    std::chrono::steady_clock::time_point t;
++  };
++
+   YOLO yolo_;
++  bool debug_ = false;
+ 
+-  tools::ThreadSafeQueue<
+-    std::tuple<cv::Mat, std::chrono::steady_clock::time_point, ov::InferRequest>>
+-    queue_{16, [] { tools::logger()->debug("[MultiThreadDetector] queue is full!"); }};
++  // Keep only the newest completed result. This avoids old frames accumulating when control-side
++  // processing is momentarily slower than TensorRT.
++  tools::ThreadSafeQueue<Result, true> queue_{2};
+ };
+ 
+ }  // namespace multithread
+-
+ }  // namespace auto_aim
+ 
+-#endif  // AUTO_AIM__MT_DETECTOR_HPP
+\ No newline at end of file
++#endif  // AUTO_AIM__MT_DETECTOR_HPP
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/cuda_utils.hpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/cuda_utils.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/cuda_utils.hpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/cuda_utils.hpp	2026-12-06 10:55:09.747422818 +0000
+@@ -0,0 +1,10 @@
++// CUDA工具头文件：统一CUDA运行时错误检查。
++#pragma once
++#include <cuda_runtime_api.h>
++#include <stdexcept>
++#include <string>
++
++#define CUDA_CHECK(expr) do { \
++  const cudaError_t _e = (expr); \
++  if (_e != cudaSuccess) throw std::runtime_error(std::string(#expr) + ": " + cudaGetErrorString(_e)); \
++} while (0)
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/detection.cpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/detection.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/detection.cpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/detection.cpp	2026-12-06 10:55:09.741713460 +0000
+@@ -0,0 +1,96 @@
++// 检测后处理：解析模型输出的装甲板类别、颜色、置信度与四个角点并绘制结果。
++#include "detection.hpp"
++#include <opencv2/imgproc.hpp>
++#include <algorithm>
++#include <cmath>
++#include <iomanip>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++
++namespace {
++int clipped(float v,int max_value) {
++    return std::clamp(int(std::lround(v)),0,max_value-1);
++}
++const char* names[12] = {
++    "Small Sentry", "Small Two", "Small Three", "Small Four", "Small Five", "Small Outpost",
++    "Large Sentry", "Large One", "Large Three", "Large Four", "Large Five", "Large Base"
++};
++const char* colors[4]={"Blue","Red","Gray","Purple"};
++const cv::Scalar box_colors[4]={cv::Scalar(255,110,0),cv::Scalar(0,50,255),
++                                 cv::Scalar(170,170,170),cv::Scalar(220,50,180)};
++const cv::Scalar corner_colors[4]={cv::Scalar(0,255,255),cv::Scalar(40,255,40),
++                                    cv::Scalar(255,80,80),cv::Scalar(255,70,220)};
++}
++std::vector<Detection> decodeDetections(const std::vector<float>& pred,
++                                        const Letterbox& lb,const cv::Size& size,
++                                        float threshold,float& max_score) {
++    if (pred.size()!=30u*18u) throw std::runtime_error("Expected [1,30,18] model output");
++    std::vector<Detection> result;
++    result.reserve(16);
++    max_score=0.f;
++    for(int i=0;i<30;++i) {
++        const float* d=pred.data()+18*i;
++        bool valid=true;
++        for(int j=0;j<18;++j) if(!std::isfinite(d[j])) {valid=false;break;}
++        if(!valid) continue;
++        max_score=std::max(max_score,d[4]);
++        if(d[4]<threshold || d[4]<=0.f) continue;
++        const int cid=int(std::lround(d[5]));
++        if(cid<0 || cid>=12) continue;
++        int color=0;
++        for(int k=1;k<4;++k) if(d[6+k]>d[6+color])color=k;
++        auto X=[&](float x){return clipped((x-lb.left)/lb.scale,size.width);};
++        auto Y=[&](float y){return clipped((y-lb.top)/lb.scale,size.height);};
++        const int x1=X(d[0]),y1=Y(d[1]),x2=X(d[2]),y2=Y(d[3]);
++        if(x2<=x1 || y2<=y1)continue;
++        Detection item;
++        item.box=cv::Rect(x1,y1,x2-x1,y2-y1);
++        item.class_id=cid;item.color=color;item.confidence=d[4];
++        for(int k=0;k<4;++k) item.corners[k]=cv::Point2f(
++            std::clamp((d[10+2*k]-lb.left)/lb.scale,0.f,float(size.width-1)),
++            std::clamp((d[11+2*k]-lb.top)/lb.scale,0.f,float(size.height-1)));
++        result.push_back(item);
++    }
++    return result;
++}
++void drawDetections(cv::Mat& frame,const std::vector<Detection>& dets,
++                    double fps,double cam_ms,double pre_ms,double gpu_ms,
++                    double run_ms,double post_ms,float max_score,float conf) {
++    for(const auto& d:dets) {
++        cv::rectangle(frame,d.box,box_colors[d.color],2,cv::LINE_AA);
++        // OpenCV accepts the four corners directly; no dynamic std::vector allocation.
++        std::array<cv::Point,4> poly_points;
++        for(int k=0;k<4;++k)poly_points[k]=d.corners[k];
++        const cv::Point* poly[]={poly_points.data()};
++        int lens[]={4};
++        cv::polylines(frame,poly,lens,1,true,box_colors[d.color],2,cv::LINE_AA);
++        for(int k=0;k<4;++k) {
++            cv::circle(frame,cv::Point(d.corners[k]),5,corner_colors[k],-1,cv::LINE_AA);
++            cv::putText(frame,std::to_string(k+1),cv::Point(d.corners[k])+cv::Point(7,-5),
++                        cv::FONT_HERSHEY_SIMPLEX,0.55,corner_colors[k],2,cv::LINE_AA);
++        }
++        std::ostringstream label;
++        label << names[d.class_id] << ' ' << colors[d.color] << ' '
++              << std::fixed << std::setprecision(2) << d.confidence;
++        auto pos=d.box.tl()+cv::Point(0,-7);
++        if(pos.y<23)pos.y=d.box.y+23;
++        cv::putText(frame,label.str(),pos,cv::FONT_HERSHEY_SIMPLEX,0.55,
++                    cv::Scalar(255,255,255),2,cv::LINE_AA);
++    }
++    if(frame.empty())return;
++    // Only operate on header ROI instead of copying/compositing the entire image.
++    cv::Mat banner=frame(cv::Rect(0,0,std::min(frame.cols,960),std::min(frame.rows,118)));
++    banner.convertTo(banner,-1,0.38);
++    std::ostringstream a,b,c;
++    a << "HEBUST YOLO26 CoordAtt | Armor: " << dets.size()
++      << " | max score: " << std::fixed << std::setprecision(3) << max_score;
++    b << std::fixed << std::setprecision(1) << "FULL FPS: " << fps
++      << " | TensorRT GPU: " << gpu_ms << "ms | run: " << run_ms << "ms";
++    c << "Cam: " << cam_ms << " ms | CPU Pre: " << pre_ms
++      << " ms | Post: " << post_ms << " ms | conf: " << conf;
++    const std::array<std::string,3> lines={a.str(),b.str(),c.str()};
++    for(int i=0;i<3;++i)
++        cv::putText(frame,lines[i],cv::Point(14,30+35*i),cv::FONT_HERSHEY_SIMPLEX,
++                    0.66,cv::Scalar(80,255,130),2,cv::LINE_AA);
++}
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/detection.hpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/detection.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/detection.hpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/detection.hpp	2026-12-06 10:55:09.740340327 +0000
+@@ -0,0 +1,19 @@
++// 检测结果接口：声明装甲板边框、角点与模型输出解析函数。
++#pragma once
++#include "preprocess.hpp"
++#include <array>
++#include <opencv2/core.hpp>
++#include <vector>
++
++struct Detection {
++    cv::Rect box;
++    std::array<cv::Point2f,4> corners;
++    int class_id=0, color=0;
++    float confidence=0;
++};
++std::vector<Detection> decodeDetections(const std::vector<float>& prediction,
++                                         const Letterbox& lb,const cv::Size& original,
++                                         float threshold,float& max_score);
++void drawDetections(cv::Mat& frame,const std::vector<Detection>& detections,
++                    double fps,double cam_ms,double pre_ms,double gpu_ms,
++                    double run_ms,double post_ms,float max_score,float confidence);
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/frames.cpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/frames.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/frames.cpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/frames.cpp	2026-12-06 10:55:09.746281660 +0000
+@@ -0,0 +1,18 @@
++// 图像帧模块：管理BGR/Bayer相机数据，并在需要显示时解码为BGR。
++#include "frames.hpp"
++#include <opencv2/imgproc.hpp>
++
++const cv::Mat& CameraFrame::visualizeBgr() {
++    if (!bgr.empty()) return bgr;
++    if (bayer.empty()) return bgr;
++    int code = cv::COLOR_BayerRGGB2BGR;
++    switch (pattern) {
++        case BayerPattern::RGGB: code = cv::COLOR_BayerRGGB2BGR; break;
++        case BayerPattern::BGGR: code = cv::COLOR_BayerBGGR2BGR; break;
++        case BayerPattern::GBRG: code = cv::COLOR_BayerGBRG2BGR; break;
++        case BayerPattern::GRBG: code = cv::COLOR_BayerGRBG2BGR; break;
++        default: return bgr;
++    }
++    cv::cvtColor(bayer, bgr, code);
++    return bgr;
++}
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/frames.hpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/frames.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/frames.hpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/frames.hpp	2026-12-06 10:55:09.745158620 +0000
+@@ -0,0 +1,21 @@
++// 图像帧定义：同时支持海康原始Bayer与BGR帧。
++#pragma once
++#include <opencv2/core.hpp>
++#include <chrono>
++
++// BayerPattern indices match gpu_letterbox_bayer() argument.
++enum class BayerPattern : int { RGGB=0, BGGR=1, GBRG=2, GRBG=3, NONE=4 };
++
++struct CameraFrame {
++    std::chrono::steady_clock::time_point captured_at{};
++    cv::Mat bgr;      // The established, color-correct BGR path.
++    cv::Mat bayer;    // Raw MVS Bayer8; populated only with --gpu-bayer.
++    BayerPattern pattern = BayerPattern::NONE;
++
++    bool empty() const { return bgr.empty() && bayer.empty(); }
++    int width() const { return !bayer.empty() ? bayer.cols : bgr.cols; }
++    int height() const { return !bayer.empty() ? bayer.rows : bgr.rows; }
++    cv::Size size() const { return {width(), height()}; }
++    // Only invoke when visualization or saving is actually requested.
++    const cv::Mat& visualizeBgr();
++};
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/gpu_letterbox.cu /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/gpu_letterbox.cu
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/gpu_letterbox.cu	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/gpu_letterbox.cu	2026-12-06 10:55:09.736462615 +0000
+@@ -0,0 +1,199 @@
++// CUDA内核：直接处理原始Bayer或BGR图像，完成Letterbox与FP16归一化。
++#include "gpu_letterbox.hpp"
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++// Compare against CPU cv::resize(cv::INTER_LINEAR): pixel values can differ by 1 LSB
++// due to OpenCV's fixed-point interpolation. Coordinate mapping is unchanged.
++template <typename T>
++__global__ void letterboxKernel(const uint8_t* __restrict__ src,
++                                int width, int height, int pitch,
++                                int new_width, int new_height, int left, int top,
++                                bool model_bgr, T* __restrict__ dst) {
++    constexpr int S = 640;
++    const int p = blockIdx.x * blockDim.x + threadIdx.x;
++    if (p >= S * S) return;
++    const int x = p % S;
++    const int y = p / S;
++    float b = 114.f, g = 114.f, r = 114.f;
++    const int xx = x - left, yy = y - top;
++    if (xx >= 0 && yy >= 0 && xx < new_width && yy < new_height) {
++        const float sx = ((xx + 0.5f) * width / new_width) - 0.5f;
++        const float sy = ((yy + 0.5f) * height / new_height) - 0.5f;
++        int x0 = static_cast<int>(floorf(sx));
++        int y0 = static_cast<int>(floorf(sy));
++        float ax = sx - x0, ay = sy - y0;
++        if (x0 < 0) { x0 = 0; ax = 0.f; }
++        if (y0 < 0) { y0 = 0; ay = 0.f; }
++        if (x0 >= width - 1) { x0 = width - 1; ax = 0.f; }
++        if (y0 >= height - 1) { y0 = height - 1; ay = 0.f; }
++        const int x1 = min(x0 + 1, width - 1), y1 = min(y0 + 1, height - 1);
++        const uint8_t* s00 = src + y0 * pitch + x0 * 3;
++        const uint8_t* s01 = src + y0 * pitch + x1 * 3;
++        const uint8_t* s10 = src + y1 * pitch + x0 * 3;
++        const uint8_t* s11 = src + y1 * pitch + x1 * 3;
++        float ch[3];
++        #pragma unroll
++        for (int c = 0; c < 3; ++c) {
++            float v0 = (1.f - ax) * s00[c] + ax * s01[c];
++            float v1 = (1.f - ax) * s10[c] + ax * s11[c];
++            // Match uchar rounding before 0..1 normalization as closely as possible.
++            ch[c] = min(255.f, max(0.f, nearbyintf((1.f - ay) * v0 + ay * v1)));
++        }
++        b = ch[0]; g = ch[1]; r = ch[2];
++    }
++    constexpr int PLANE = S * S;
++    // For model_bgr=false: BGR camera bytes -> RGB model input.
++    dst[p] = static_cast<T>((model_bgr ? b : r) * (1.f / 255.f));
++    dst[p + PLANE] = static_cast<T>(g * (1.f / 255.f));
++    dst[p + 2 * PLANE] = static_cast<T>((model_bgr ? r : b) * (1.f / 255.f));
++}
++
++void launch_letterbox_bgr(const uint8_t* src, int width, int height, int pitch,
++                          int new_width, int new_height, int left, int top,
++                          bool model_bgr, bool half_output, void* dst, cudaStream_t stream) {
++    const int count = 640 * 640;
++    const int threads = 256;
++    const int blocks = (count + threads - 1) / threads;
++    if (half_output)
++        letterboxKernel<__half><<<blocks,threads,0,stream>>>(src,width,height,pitch,
++            new_width,new_height,left,top,model_bgr,static_cast<__half*>(dst));
++    else
++        letterboxKernel<float><<<blocks,threads,0,stream>>>(src,width,height,pitch,
++            new_width,new_height,left,top,model_bgr,static_cast<float*>(dst));
++}
++
++// Direct raw Bayer8 -> normalized planar RGB. This intentionally performs a
++// conventional bilinear demosaic; OpenCV's implementation is not bit-identical.
++// Never use --gpu-bayer for official accuracy tests before A/B validation.
++__device__ __forceinline__ unsigned char bayerRead(const uint8_t* src, int pitch,
++                                                   int width, int height, int x, int y) {
++    x = max(0, min(width-1, x));
++    y = max(0, min(height-1, y));
++    return src[y*pitch+x];
++}
++
++__device__ __forceinline__ float3 bayerBgrAt(const uint8_t* src, int pitch,
++                                             int width, int height,
++                                             int x, int y, int pattern) {
++    // Pixel pattern: 0 RGGB (R at 0,0), 1 BGGR, 2 GBRG, 3 GRBG.
++    const int rx = pattern == 1 || pattern == 3 ? 1 : 0;
++    const int ry = pattern == 1 || pattern == 2 ? 1 : 0;
++    const int bx = 1-rx, by = 1-ry;
++    const int px = x & 1, py = y & 1;
++    const float c = float(bayerRead(src,pitch,width,height,x,y));
++    const float lr = 0.5f * (float(bayerRead(src,pitch,width,height,x-1,y)) +
++                              float(bayerRead(src,pitch,width,height,x+1,y)));
++    const float ud = 0.5f * (float(bayerRead(src,pitch,width,height,x,y-1)) +
++                              float(bayerRead(src,pitch,width,height,x,y+1)));
++    if (px == rx && py == ry) { // red site
++        float g = 0.5f*(lr+ud);
++        float b = 0.25f*(float(bayerRead(src,pitch,width,height,x-1,y-1))+
++                         float(bayerRead(src,pitch,width,height,x+1,y-1))+
++                         float(bayerRead(src,pitch,width,height,x-1,y+1))+
++                         float(bayerRead(src,pitch,width,height,x+1,y+1)));
++        return make_float3(b,g,c);
++    }
++    if (px == bx && py == by) { // blue site
++        float g = 0.5f*(lr+ud);
++        float r = 0.25f*(float(bayerRead(src,pitch,width,height,x-1,y-1))+
++                         float(bayerRead(src,pitch,width,height,x+1,y-1))+
++                         float(bayerRead(src,pitch,width,height,x-1,y+1))+
++                         float(bayerRead(src,pitch,width,height,x+1,y+1)));
++        return make_float3(c,g,r);
++    }
++    // Green pixel on the red row or the blue row.
++    if (py == ry) return make_float3(ud,c,lr);
++    return make_float3(lr,c,ud);
++}
++
++// In an exact 2:1 resize, the four demosaiced pixels have equal weight.
++__device__ __forceinline__ float primary2x(const uint8_t* src, int pitch,
++                                           int width, int height,
++                                           int x, int y, int dx, int dy) {
++    const int center = bayerRead(src,pitch,width,height,x,y);
++    const int horizontal = bayerRead(src,pitch,width,height,x+dx,y);
++    const int vertical = bayerRead(src,pitch,width,height,x,y+dy);
++    const int diagonal = bayerRead(src,pitch,width,height,x+dx,y+dy);
++    return (9*center+3*horizontal+3*vertical+diagonal)*(1.f/16.f);
++}
++
++__device__ __forceinline__ float3 bayerBgr2x(const uint8_t* src, int pitch,
++                                            int width, int height,
++                                            int x, int y, int pattern) {
++    const int rx = pattern == 1 || pattern == 3;
++    const int ry = pattern == 1 || pattern == 2;
++    const int red_x = 2*x+rx, red_y = 2*y+ry;
++    const int blue_x = 2*x+1-rx, blue_y = 2*y+1-ry;
++    const int outer_x = 2*rx-1, outer_y = 2*ry-1;
++    const float r = primary2x(src,pitch,width,height,red_x,red_y,-2*outer_x,-2*outer_y);
++    const float b = primary2x(src,pitch,width,height,blue_x,blue_y,2*outer_x,2*outer_y);
++    const int green_inside = bayerRead(src,pitch,width,height,blue_x,red_y)
++                           + bayerRead(src,pitch,width,height,red_x,blue_y);
++    const int green_outside = bayerRead(src,pitch,width,height,red_x+outer_x,red_y)
++                            + bayerRead(src,pitch,width,height,red_x,red_y+outer_y)
++                            + bayerRead(src,pitch,width,height,blue_x-outer_x,blue_y)
++                            + bayerRead(src,pitch,width,height,blue_x,blue_y-outer_y);
++    const float g = (6*green_inside+green_outside)*(1.f/16.f);
++    return make_float3(nearbyintf(b),nearbyintf(g),nearbyintf(r));
++}
++
++template<typename T, bool Downsample2x = false>
++__global__ void bayerLetterboxKernel(const uint8_t* __restrict__ src,
++                                     int width,int height,int pitch,
++                                     int new_width,int new_height,int left,int top,
++                                     int pattern,bool model_bgr,T* __restrict__ dst) {
++    constexpr int S=640, PLANE=S*S;
++    const int p = blockIdx.x*blockDim.x+threadIdx.x;
++    if(p>=PLANE) return;
++    const int x=p%S,y=p/S, xx=x-left,yy=y-top;
++    float3 color=make_float3(114.f,114.f,114.f); // B G R
++    if(xx>=0 && yy>=0 && xx<new_width && yy<new_height) {
++        if constexpr (Downsample2x) {
++            color=bayerBgr2x(src,pitch,width,height,xx,yy,pattern);
++        } else {
++            const float sx = (xx+0.5f)*float(width)/new_width-0.5f;
++            const float sy = (yy+0.5f)*float(height)/new_height-0.5f;
++            int x0=int(floorf(sx)),y0=int(floorf(sy));
++            float ax=sx-x0,ay=sy-y0;
++            if(x0<0){x0=0;ax=0.f;}
++            if(y0<0){y0=0;ay=0.f;}
++            if(x0>=width-1){x0=width-1;ax=0.f;}
++            if(y0>=height-1){y0=height-1;ay=0.f;}
++            const int x1=min(x0+1,width-1),y1=min(y0+1,height-1);
++            const float3 c00=bayerBgrAt(src,pitch,width,height,x0,y0,pattern);
++            const float3 c01=bayerBgrAt(src,pitch,width,height,x1,y0,pattern);
++            const float3 c10=bayerBgrAt(src,pitch,width,height,x0,y1,pattern);
++            const float3 c11=bayerBgrAt(src,pitch,width,height,x1,y1,pattern);
++            color.x=nearbyintf((1.f-ay)*((1.f-ax)*c00.x+ax*c01.x)+ay*((1.f-ax)*c10.x+ax*c11.x));
++            color.y=nearbyintf((1.f-ay)*((1.f-ax)*c00.y+ax*c01.y)+ay*((1.f-ax)*c10.y+ax*c11.y));
++            color.z=nearbyintf((1.f-ay)*((1.f-ax)*c00.z+ax*c01.z)+ay*((1.f-ax)*c10.z+ax*c11.z));
++        }
++    }
++    constexpr float INV=1.f/255.f;
++    dst[p]=static_cast<T>((model_bgr?color.x:color.z)*INV);
++    dst[p+PLANE]=static_cast<T>(color.y*INV);
++    dst[p+2*PLANE]=static_cast<T>((model_bgr?color.z:color.x)*INV);
++}
++void launch_letterbox_bayer(const uint8_t* src, int width, int height, int pitch,
++                            int new_width, int new_height, int left, int top,
++                            int bayer_pattern, bool model_bgr, bool half_output,
++                            void* dst, cudaStream_t stream, bool allow_2x) {
++    constexpr int threads=256, count=640*640;
++    const int blocks=(count+threads-1)/threads;
++    if (allow_2x && width == 2*new_width && height == 2*new_height) {
++        if (half_output)
++            bayerLetterboxKernel<__half,true><<<blocks,threads,0,stream>>>(src,width,height,pitch,
++              new_width,new_height,left,top,bayer_pattern,model_bgr,static_cast<__half*>(dst));
++        else
++            bayerLetterboxKernel<float,true><<<blocks,threads,0,stream>>>(src,width,height,pitch,
++              new_width,new_height,left,top,bayer_pattern,model_bgr,static_cast<float*>(dst));
++        return;
++    }
++    if (half_output)
++        bayerLetterboxKernel<__half><<<blocks,threads,0,stream>>>(src,width,height,pitch,
++          new_width,new_height,left,top,bayer_pattern,model_bgr,static_cast<__half*>(dst));
++    else
++        bayerLetterboxKernel<float><<<blocks,threads,0,stream>>>(src,width,height,pitch,
++          new_width,new_height,left,top,bayer_pattern,model_bgr,static_cast<float*>(dst));
++}
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/gpu_letterbox.hpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/gpu_letterbox.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/gpu_letterbox.hpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/gpu_letterbox.hpp	2026-12-06 10:55:09.735194080 +0000
+@@ -0,0 +1,17 @@
++// CUDA预处理接口：声明Bayer/BGR图像到模型输入的转换函数。
++#pragma once
++#include <cuda_runtime_api.h>
++#include <cstdint>
++
++// Fused bilinear resize + centered letterbox (114) + RGB CHW normalization.
++void launch_letterbox_bgr(const uint8_t* src, int width, int height, int pitch,
++                          int new_width, int new_height, int left, int top,
++                          bool model_bgr, bool half_output, void* dst, cudaStream_t stream);
++
++// EXPERIMENTAL: Bayer8 demosaic + bilinear resize + letterbox in a single pass.
++// bayer_pattern = 0:RGGB, 1:BGGR, 2:GBRG, 3:GRBG.
++// Standard bilinear demosaic is not pixel-identical to OpenCV's conversion.
++void launch_letterbox_bayer(const uint8_t* src, int width, int height, int pitch,
++                            int new_width, int new_height, int left, int top,
++                            int bayer_pattern, bool model_bgr, bool half_output,
++                            void* dst, cudaStream_t stream, bool allow_2x = false);
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/infantry_adapter.cpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/infantry_adapter.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/infantry_adapter.cpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/infantry_adapter.cpp	2026-12-06 10:55:09.744200304 +0000
+@@ -0,0 +1,126 @@
++// 模型适配层：将PraySky装甲板结果映射为原SP步兵PnP与跟踪模块的数据结构。
++#include "infantry_adapter.hpp"
++#include <opencv2/imgproc.hpp>
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++#include <string>
++
++namespace {
++// Original SP supports sentry, 1, 2, 3, 4, 5, outpost and base.
++// All 12 IDs of this specific PraySky engine are mapped explicitly.
++auto_aim::ArmorName modelName(int id) {
++  switch (id) {
++    case 0: case 6: return auto_aim::sentry;
++    case 1: return auto_aim::two;
++    case 2: case 8: return auto_aim::three;
++    case 3: case 9: return auto_aim::four;
++    case 4: case 10: return auto_aim::five;
++    case 5: return auto_aim::outpost;
++    case 7: return auto_aim::one;
++    case 11: return auto_aim::base;
++    default: return auto_aim::not_armor;
++  }
++}
++auto_aim::ArmorType modelType(int id) {
++  return id >= 6 ? auto_aim::big : auto_aim::small;
++}
++auto_aim::Color modelColor(int c) {
++  switch(c) {
++    case 0: return auto_aim::blue;
++    case 1: return auto_aim::red;
++    case 2: return auto_aim::extinguish; // model Gray
++    case 3: return auto_aim::purple;
++    default: throw std::runtime_error("Unsupported model color");
++  }
++}
++// This team's keypoints must match the TL -> TR -> BR -> BL order of Solver::solve.
++std::vector<cv::Point2f> orderForPnP(const std::array<cv::Point2f,4>& p) {
++  std::vector<cv::Point2f> a(p.begin(),p.end());
++  std::sort(a.begin(),a.end(),[](auto u,auto v){return u.y<v.y;});
++  auto t0=a[0],t1=a[1],b0=a[2],b1=a[3];
++  if(t0.x>t1.x) std::swap(t0,t1);
++  if(b0.x>b1.x) std::swap(b0,b1);
++  return {t0,t1,b1,b0};
++}
++bool geometryOK(const std::vector<cv::Point2f>& p,cv::Size size) {
++  if(size.width<=0||size.height<=0||p.size()!=4)return false;
++  for(auto q:p) if(!std::isfinite(q.x)||!std::isfinite(q.y)) return false;
++  const double w=std::min(cv::norm(p[0]-p[1]),cv::norm(p[3]-p[2]));
++  const double h=std::min(cv::norm(p[0]-p[3]),cv::norm(p[1]-p[2]));
++  const double area=std::abs(cv::contourArea(p));
++  return w>=3.0 && h>=2.0 && area>=10.0;
++}
++}
++
++InfantryAdapter::InfantryAdapter(const YAML::Node& y)
++: recognize_all_(y["recognize_all"] ? y["recognize_all"].as<bool>() : false),
++  threshold_(y["min_confidence"] ? y["min_confidence"].as<float>() : .25f) {
++  if(!std::isfinite(threshold_) || threshold_<0.f || threshold_>1.f)
++    throw std::runtime_error("min_confidence must be within [0,1]");
++
++  // In recognize_all mode, neither enemy_color nor infantry_numbers limits detection.
++  // Keep red as a harmless fallback for the original Tracker constructor.
++  if(y["enemy_color"]) {
++    const std::string c=y["enemy_color"].as<std::string>();
++    if(c=="red") color_=auto_aim::red;
++    else if(c=="blue") color_=auto_aim::blue;
++    else if(!recognize_all_)
++      throw std::runtime_error("enemy_color must be red or blue in filtered mode");
++  } else if(!recognize_all_) {
++    throw std::runtime_error("enemy_color is required when recognize_all=false");
++  }
++
++  if(!recognize_all_) {
++    if(!y["infantry_numbers"])
++      throw std::runtime_error("infantry_numbers is required when recognize_all=false");
++    const auto numbers=y["infantry_numbers"].as<std::vector<int>>();
++    for(const int n:numbers) {
++      if(n<3 || n>5)
++        throw std::runtime_error("Filtered mode supports infantry_numbers 3,4,5 only");
++      allowed_[n-3]=true;      // Small Three/Four/Five, model ids 2/3/4
++      allowed_[n-3+3]=true;    // Large Three/Four/Five, model ids 8/9/10
++    }
++    if(std::none_of(allowed_.begin(),allowed_.end(),[](bool x){return x;}))
++      throw std::runtime_error("infantry_numbers may not be empty in filtered mode");
++  }
++}
++
++bool InfantryAdapter::accepts(const Detection& d) const {
++  if(d.class_id<0 || d.class_id>=12 || d.color<0 || d.color>=4 ||
++     !std::isfinite(d.confidence) || d.confidence<threshold_ || d.confidence<=0.f)
++    return false;
++  if(recognize_all_) return true;
++
++  int index=-1;
++  switch(d.class_id) {
++    case 2: index=0; break; // Small Three
++    case 3: index=1; break; // Small Four
++    case 4: index=2; break; // Small Five
++    case 8: index=3; break; // Large Three
++    case 9: index=4; break; // Large Four
++    case 10:index=5; break; // Large Five
++    default:return false;
++  }
++  return allowed_[index] && modelColor(d.color)==color_;
++}
++
++std::list<auto_aim::Armor> InfantryAdapter::convert(
++    const std::vector<Detection>& detections, cv::Size frame_size) const {
++  std::list<auto_aim::Armor> result;
++  for(const auto& d:detections) {
++    if(!accepts(d))continue;
++    auto corners=orderForPnP(d.corners);
++    if(!geometryOK(corners,frame_size))continue;
++    result.emplace_back(d.class_id,d.confidence,d.box,corners);
++    auto& a=result.back();
++    a.color=modelColor(d.color);  // NEVER replace model color with configured enemy color.
++    a.name=modelName(d.class_id);
++    a.type=modelType(d.class_id);
++    a.priority=auto_aim::ArmorPriority::first;
++    a.class_id=d.class_id;
++    a.center_norm=cv::Point2f(a.center.x/frame_size.width,a.center.y/frame_size.height);
++    a.duplicated=false;
++  }
++  return result;
++}
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/infantry_adapter.hpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/infantry_adapter.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/infantry_adapter.hpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/infantry_adapter.hpp	2026-12-06 10:55:09.742850411 +0000
+@@ -0,0 +1,22 @@
++// 步兵适配器接口：提供识别策略、类别映射与角点转化。
++#pragma once
++#include "detection.hpp"
++#include "tasks/auto_aim/armor.hpp"
++#include <yaml-cpp/yaml.h>
++#include <list>
++#include <array>
++class InfantryAdapter {
++public:
++  explicit InfantryAdapter(const YAML::Node& settings);
++  std::list<auto_aim::Armor> convert(const std::vector<Detection>& detections,
++                                     cv::Size frame_size) const;
++  bool accepts(const Detection& d) const;
++  auto_aim::Color enemy() const {return color_;}
++  bool recognizeAll() const {return recognize_all_;}
++  float threshold() const {return threshold_;}
++private:
++  auto_aim::Color color_=auto_aim::red;
++  bool recognize_all_=false;
++  std::array<bool,6> allowed_{}; // model class IDs 2,3,4,8,9,10 map to indices 0..5
++  float threshold_;
++};
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/preprocess.cpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/preprocess.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/preprocess.cpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/preprocess.cpp	2026-12-06 10:55:09.739016670 +0000
+@@ -0,0 +1,51 @@
++// CPU预处理参照路径：执行Letterbox缩放、颜色通道和模型输入格式转换。
++#include "preprocess.hpp"
++#include <opencv2/imgproc.hpp>
++#include <algorithm>
++#include <stdexcept>
++
++Letterbox letterboxFor(const cv::Size& size) {
++    if (size.width <= 0 || size.height <= 0) throw std::runtime_error("Invalid frame size");
++    constexpr int S = 640;
++    const float r = std::min(float(S) / size.width, float(S) / size.height);
++    const int nw = std::max(1, std::min(S, int(size.width * r)));
++    const int nh = std::max(1, std::min(S, int(size.height * r)));
++    return {r, (S-nw)/2, (S-nh)/2, nw, nh};
++}
++CpuPreprocessor::CpuPreprocessor(): canvas_(S,S,CV_8UC3),fp16_(ELEMENTS),fp32_(ELEMENTS) {
++    for (int i = 0; i < 256; ++i) {
++        const float v = float(i) * (1.f / 255.f);
++        lut16_[i] = __float2half(v);
++        lut32_[i] = v;
++    }
++}
++Letterbox CpuPreprocessor::run(const cv::Mat& bgr, nvinfer1::DataType type, bool model_bgr) {
++    const auto lb = letterboxFor(bgr.size());
++    canvas_.setTo(cv::Scalar(114,114,114));
++    cv::resize(bgr, canvas_(cv::Rect(lb.left,lb.top,lb.new_width,lb.new_height)),
++               cv::Size(lb.new_width,lb.new_height),0,0,cv::INTER_LINEAR);
++    const int first = model_bgr ? 0 : 2, last = model_bgr ? 2 : 0;
++    constexpr size_t P = size_t(S)*S;
++    if (type == nvinfer1::DataType::kHALF) {
++        for (int y=0;y<S;++y) {
++            const auto* row = canvas_.ptr<cv::Vec3b>(y);
++            for (int x=0;x<S;++x) {
++                const auto& v = row[x]; const size_t i = size_t(y)*S+x;
++                fp16_[i]=lut16_[v[first]]; fp16_[i+P]=lut16_[v[1]]; fp16_[i+2*P]=lut16_[v[last]];
++            }
++        }
++    } else if (type == nvinfer1::DataType::kFLOAT) {
++        for (int y=0;y<S;++y) {
++            const auto* row = canvas_.ptr<cv::Vec3b>(y);
++            for (int x=0;x<S;++x) {
++                const auto& v = row[x]; const size_t i = size_t(y)*S+x;
++                fp32_[i]=lut32_[v[first]]; fp32_[i+P]=lut32_[v[1]]; fp32_[i+2*P]=lut32_[v[last]];
++            }
++        }
++    } else throw std::runtime_error("Unsupported engine input dtype");
++    return lb;
++}
++const void* CpuPreprocessor::data(nvinfer1::DataType type) const {
++    return type == nvinfer1::DataType::kHALF
++        ? static_cast<const void*>(fp16_.data()) : static_cast<const void*>(fp32_.data());
++}
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/preprocess.hpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/preprocess.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/preprocess.hpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/preprocess.hpp	2026-12-06 10:55:09.737712741 +0000
+@@ -0,0 +1,25 @@
++// 预处理数据结构：声明Letterbox与CPU参照预处理接口。
++#pragma once
++#include <NvInfer.h>
++#include <cuda_fp16.h>
++#include <opencv2/core.hpp>
++#include <array>
++#include <vector>
++
++struct Letterbox { float scale = 1.f; int left = 0, top = 0; int new_width = 640, new_height = 640; };
++Letterbox letterboxFor(const cv::Size& size);
++
++class CpuPreprocessor {
++public:
++    static constexpr int S = 640;
++    static constexpr size_t ELEMENTS = 3u * S * S;
++    CpuPreprocessor();
++    Letterbox run(const cv::Mat& bgr, nvinfer1::DataType type, bool model_bgr);
++    const void* data(nvinfer1::DataType type) const;
++private:
++    cv::Mat canvas_;
++    std::vector<__half> fp16_;
++    std::vector<float> fp32_;
++    std::array<__half,256> lut16_{};
++    std::array<float,256> lut32_{};
++};
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/trt_runner.cpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/trt_runner.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/trt_runner.cpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/trt_runner.cpp	2026-12-06 10:55:09.733774994 +0000
+@@ -0,0 +1,202 @@
++// TensorRT推理引擎：加载FP16模型，执行CUDA预处理与推理，回传结果。
++#include "trt_runner.hpp"
++#include "cuda_utils.hpp"
++#include "gpu_letterbox.hpp"
++#include <cuda_fp16.h>
++#include <algorithm>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++
++namespace {
++size_t countElements(const nvinfer1::Dims& dims) {
++    size_t result = 1;
++    for (int i=0; i<dims.nbDims; ++i) {
++        if (dims.d[i] <= 0) throw std::runtime_error("Unresolved tensor dimension");
++        result *= static_cast<size_t>(dims.d[i]);
++    }
++    return result;
++}
++std::string shape(const nvinfer1::Dims& d) {
++    std::ostringstream s; s << '[';
++    for (int i=0;i<d.nbDims;++i) { if(i) s << ','; s << d.d[i]; }
++    s << ']'; return s.str();
++}
++size_t dtypeBytes(nvinfer1::DataType t) {
++    if (t == nvinfer1::DataType::kFLOAT) return 4;
++    if (t == nvinfer1::DataType::kHALF) return 2;
++    throw std::runtime_error("FP16/FP32 engine I/O required");
++}
++}
++void TensorRT::Logger::log(Severity s, const char* msg) noexcept {
++    if (s <= Severity::kWARNING) std::cerr << "[TRT] " << msg << '\n';
++}
++TensorRT::TensorRT(const std::string& path, bool profile_gpu, bool zero_copy_raw)
++    : profile_gpu_(profile_gpu), zero_copy_raw_(zero_copy_raw) {
++    std::ifstream f(path,std::ios::binary|std::ios::ate);
++    if (!f) throw std::runtime_error("Cannot open TensorRT engine: " + path);
++    const auto length = f.tellg();
++    if (length <= 0) throw std::runtime_error("Engine is empty");
++    f.seekg(0); std::vector<char> serialized(static_cast<size_t>(length));
++    f.read(serialized.data(),static_cast<std::streamsize>(length));
++    if (!f) throw std::runtime_error("Cannot read engine");
++    runtime_.reset(nvinfer1::createInferRuntime(logger_));
++    if (!runtime_) throw std::runtime_error("createInferRuntime failed");
++    engine_.reset(runtime_->deserializeCudaEngine(serialized.data(),serialized.size()));
++    if (!engine_) throw std::runtime_error("Incompatible engine: build FP16 engine on this Jetson");
++    context_.reset(engine_->createExecutionContext());
++    if (!context_) throw std::runtime_error("createExecutionContext failed");
++    if (engine_->getNbIOTensors() != 2) throw std::runtime_error("Expected one input and one output tensor");
++    for (int i=0; i<engine_->getNbIOTensors(); ++i) {
++        std::string name=engine_->getIOTensorName(i);
++        if (engine_->getTensorIOMode(name.c_str())==nvinfer1::TensorIOMode::kINPUT) input_name_=name;
++        else output_name_=name;
++    }
++    if (input_name_.empty() || output_name_.empty()) throw std::runtime_error("Bad I/O tensor names");
++    auto in_dims = engine_->getTensorShape(input_name_.c_str());
++    if (in_dims.nbDims!=4) throw std::runtime_error("Input must be 4D");
++    if (in_dims.d[0]==-1) in_dims.d[0]=1;
++    if (in_dims.d[0]!=1 || in_dims.d[1]!=3 || in_dims.d[2]!=640 || in_dims.d[3]!=640)
++        throw std::runtime_error("Expected input [1,3,640,640], got " + shape(in_dims));
++    if (!context_->setInputShape(input_name_.c_str(),in_dims)) throw std::runtime_error("setInputShape failed");
++    auto out_dims=context_->getTensorShape(output_name_.c_str());
++    if (out_dims.nbDims!=3 || out_dims.d[0]!=1 || out_dims.d[1]!=30 || out_dims.d[2]!=18)
++        throw std::runtime_error("Expected output [1,30,18], got " + shape(out_dims));
++    input_dtype_=engine_->getTensorDataType(input_name_.c_str());
++    output_dtype_=engine_->getTensorDataType(output_name_.c_str());
++    input_elements_=countElements(in_dims); output_elements_=countElements(out_dims);
++    input_bytes_=input_elements_*dtypeBytes(input_dtype_);
++    output_bytes_=output_elements_*dtypeBytes(output_dtype_);
++    decoded_.resize(output_elements_);
++    CUDA_CHECK(cudaStreamCreateWithFlags(&stream_,cudaStreamNonBlocking));
++    for (auto& e: events_) CUDA_CHECK(cudaEventCreateWithFlags(&e,cudaEventDefault));
++    CUDA_CHECK(cudaMalloc(&device_input_,input_bytes_));
++    CUDA_CHECK(cudaMalloc(&device_output_,output_bytes_));
++    // Pinned output allows the D2H transfer to be asynchronous on this stream.
++    CUDA_CHECK(cudaHostAlloc(&pinned_output_,output_bytes_,cudaHostAllocDefault));
++    if (!context_->setTensorAddress(input_name_.c_str(),device_input_) ||
++        !context_->setTensorAddress(output_name_.c_str(),device_output_))
++        throw std::runtime_error("setTensorAddress failed");
++    std::cout << "[TRT] input=" << shape(in_dims) << " dtype=" << (input_bytes_/input_elements_*8)
++              << "bit output=" << shape(out_dims) << " dtype=" << (output_bytes_/output_elements_*8)
++              << "bit | GPU profile=" << profile_gpu_ << '\n';
++}
++TensorRT::~TensorRT() {
++    if (stream_) cudaStreamSynchronize(stream_);
++    if (graph_exec_) cudaGraphExecDestroy(graph_exec_);
++    if (device_src_) cudaFree(device_src_);
++    if (pinned_src_) cudaFreeHost(pinned_src_);
++    if (pinned_output_) cudaFreeHost(pinned_output_);
++    if (device_input_) cudaFree(device_input_);
++    if (device_output_) cudaFree(device_output_);
++    for (auto& e: events_) if(e) cudaEventDestroy(e);
++    if(stream_) cudaStreamDestroy(stream_);
++}
++void TensorRT::ensureSource(size_t bytes) {
++    if (bytes <= src_capacity_) return;
++    // The previous frame is synchronized before the source storage can be reused.
++    if (device_src_) { CUDA_CHECK(cudaFree(device_src_)); device_src_=nullptr; }
++    if (pinned_src_) { CUDA_CHECK(cudaFreeHost(pinned_src_)); pinned_src_=nullptr; mapped_src_=nullptr; }
++    CUDA_CHECK(cudaHostAlloc(&pinned_src_,bytes,zero_copy_raw_?cudaHostAllocMapped:cudaHostAllocDefault));
++    if (zero_copy_raw_) CUDA_CHECK(cudaHostGetDevicePointer(&mapped_src_,pinned_src_,0));
++    CUDA_CHECK(cudaMalloc(&device_src_,bytes));
++    src_capacity_=bytes;
++}
++void TensorRT::enableCudaGraph() {
++    CUDA_CHECK(cudaMemsetAsync(device_input_,0,input_bytes_,stream_));
++    if (!context_->enqueueV3(stream_)) { std::cerr << "[GRAPH] warmup failed, normal enqueue\n"; return; }
++    CUDA_CHECK(cudaStreamSynchronize(stream_));
++    cudaGraph_t graph = nullptr;
++    cudaError_t err = cudaStreamBeginCapture(stream_,cudaStreamCaptureModeGlobal);
++    if (err!=cudaSuccess) {
++        std::cerr << "[GRAPH] capture start failed: " << cudaGetErrorString(err) << '\n';
++        cudaGetLastError(); return;
++    }
++    const bool ok = context_->enqueueV3(stream_);
++    err = cudaStreamEndCapture(stream_,&graph);
++    if (!ok || err!=cudaSuccess || !graph) {
++        std::cerr << "[GRAPH] unsupported, standard enqueueV3 used\n";
++        if(graph) cudaGraphDestroy(graph);
++        cudaGetLastError(); return;
++    }
++    // CUDA 12.6 supports the three-argument overload (flags) here.
++    err=cudaGraphInstantiate(&graph_exec_,graph,0ULL);
++    cudaGraphDestroy(graph);
++    if (err!=cudaSuccess) {
++        std::cerr << "[GRAPH] instantiate failed: " << cudaGetErrorString(err) << '\n';
++        graph_exec_=nullptr; cudaGetLastError(); return;
++    }
++    std::cout << "[GRAPH] enabled (TensorRT only)\n";
++}
++const std::vector<float>& TensorRT::execute(GpuTimings& t, bool has_upload, bool has_preprocess) {
++    if (graph_exec_) CUDA_CHECK(cudaGraphLaunch(graph_exec_,stream_));
++    else if (!context_->enqueueV3(stream_)) throw std::runtime_error("TensorRT enqueueV3 failed");
++    CUDA_CHECK(cudaEventRecord(events_[3],stream_));
++    CUDA_CHECK(cudaMemcpyAsync(pinned_output_,device_output_,output_bytes_,cudaMemcpyDeviceToHost,stream_));
++    if (profile_gpu_) CUDA_CHECK(cudaEventRecord(events_[4],stream_));
++    // Detection NMS output is CPU decoded, so one wait per frame remains necessary.
++    CUDA_CHECK(cudaStreamSynchronize(stream_));
++    CUDA_CHECK(cudaEventElapsedTime(&t.infer_ms,events_[2],events_[3]));
++    if (profile_gpu_) {
++        if (has_upload) CUDA_CHECK(cudaEventElapsedTime(&t.h2d_ms,events_[0],events_[1]));
++        if (has_preprocess) CUDA_CHECK(cudaEventElapsedTime(&t.preprocess_ms,events_[1],events_[2]));
++        CUDA_CHECK(cudaEventElapsedTime(&t.d2h_ms,events_[3],events_[4]));
++    }
++    if (output_dtype_ == nvinfer1::DataType::kFLOAT) {
++        std::memcpy(decoded_.data(),pinned_output_,output_bytes_);
++    } else {
++        const auto* half = static_cast<const __half*>(pinned_output_);
++        for (size_t i=0;i<output_elements_;++i) decoded_[i]=__half2float(half[i]);
++    }
++    return decoded_;
++}
++const std::vector<float>& TensorRT::runCpu(const void* input, size_t elements, GpuTimings& t) {
++    t={};
++    if (!input || elements!=input_elements_) throw std::runtime_error("Bad input size");
++    if(profile_gpu_)CUDA_CHECK(cudaEventRecord(events_[0],stream_));
++    CUDA_CHECK(cudaMemcpyAsync(device_input_,input,input_bytes_,cudaMemcpyHostToDevice,stream_));
++    if(profile_gpu_)CUDA_CHECK(cudaEventRecord(events_[1],stream_));
++    CUDA_CHECK(cudaEventRecord(events_[2],stream_));
++    return execute(t,true,false);
++}
++const std::vector<float>& TensorRT::runGpu(const CameraFrame& frame, bool model_bgr, GpuTimings& t,
++                                          bool allow_bayer_2x) {
++    t={};
++    const bool is_raw = !frame.bayer.empty();
++    const cv::Mat& pixels=is_raw?frame.bayer:frame.bgr;
++    if (pixels.empty() || (is_raw?pixels.type()!=CV_8UC1:pixels.type()!=CV_8UC3))
++        throw std::runtime_error("Expected Bayer8/BGR8 frame");
++    if (is_raw && frame.pattern==BayerPattern::NONE)
++        throw std::runtime_error("Unrecognized Bayer format");
++    const size_t row_bytes=size_t(pixels.cols)*pixels.elemSize();
++    const size_t bytes=row_bytes*size_t(pixels.rows);
++    ensureSource(bytes);
++    if (pixels.isContinuous()) std::memcpy(pinned_src_,pixels.data,bytes);
++    else for (int y=0; y<pixels.rows; ++y)
++        std::memcpy(static_cast<unsigned char*>(pinned_src_)+size_t(y)*row_bytes,
++                    pixels.ptr(y),row_bytes);
++    const bool use_map = is_raw && zero_copy_raw_;
++    if(profile_gpu_) CUDA_CHECK(cudaEventRecord(events_[0],stream_));
++    const uint8_t* gpu_src=nullptr;
++    if (use_map) gpu_src=static_cast<const uint8_t*>(mapped_src_);
++    else {
++        CUDA_CHECK(cudaMemcpyAsync(device_src_,pinned_src_,bytes,cudaMemcpyHostToDevice,stream_));
++        gpu_src=static_cast<const uint8_t*>(device_src_);
++    }
++    if(profile_gpu_) CUDA_CHECK(cudaEventRecord(events_[1],stream_));
++    const auto lb=letterboxFor(frame.size());
++    const bool half = input_dtype_==nvinfer1::DataType::kHALF;
++    if (is_raw)
++        launch_letterbox_bayer(gpu_src,pixels.cols,pixels.rows,static_cast<int>(row_bytes),
++                               lb.new_width,lb.new_height,lb.left,lb.top,
++                               static_cast<int>(frame.pattern),model_bgr,half,device_input_,stream_,allow_bayer_2x);
++    else
++        launch_letterbox_bgr(gpu_src,pixels.cols,pixels.rows,static_cast<int>(row_bytes),
++                             lb.new_width,lb.new_height,lb.left,lb.top,
++                             model_bgr,half,device_input_,stream_);
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaEventRecord(events_[2],stream_));
++    return execute(t,true,true);
++}
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/trt_runner.hpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/trt_runner.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tensorrt/trt_runner.hpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tensorrt/trt_runner.hpp	2026-12-06 10:55:09.732287579 +0000
+@@ -0,0 +1,58 @@
++// TensorRT运行器接口：声明引擎推理和GPU计时结构。
++#pragma once
++#include "frames.hpp"
++#include "preprocess.hpp"
++#include <NvInfer.h>
++#include <cuda_runtime_api.h>
++#include <cuda_fp16.h>
++#include <memory>
++#include <string>
++#include <vector>
++
++struct GpuTimings {
++    float infer_ms = 0.f;
++    float h2d_ms = 0.f;
++    float preprocess_ms = 0.f;
++    float d2h_ms = 0.f;
++};
++
++class TensorRT {
++public:
++    explicit TensorRT(const std::string& engine_path, bool profile_gpu, bool zero_copy_raw);
++    ~TensorRT();
++    TensorRT(const TensorRT&) = delete;
++    TensorRT& operator=(const TensorRT&) = delete;
++    nvinfer1::DataType inputType() const { return input_dtype_; }
++    void enableCudaGraph();
++    // CPU input is already 640x640 CHW in the engine's exact I/O type.
++    const std::vector<float>& runCpu(const void* input, size_t elements, GpuTimings& timings);
++    // GPU-fused preprocessing. --gpu-bayer inputs raw Bayer8, otherwise BGR8.
++    const std::vector<float>& runGpu(const CameraFrame& frame, bool model_bgr, GpuTimings& timings,
++                                     bool allow_bayer_2x = false);
++private:
++    struct Logger final : nvinfer1::ILogger {
++        void log(Severity severity, const char* msg) noexcept override;
++    } logger_;
++    std::unique_ptr<nvinfer1::IRuntime> runtime_;
++    std::unique_ptr<nvinfer1::ICudaEngine> engine_;
++    std::unique_ptr<nvinfer1::IExecutionContext> context_;
++    std::string input_name_, output_name_;
++    nvinfer1::DataType input_dtype_ = nvinfer1::DataType::kFLOAT;
++    nvinfer1::DataType output_dtype_ = nvinfer1::DataType::kFLOAT;
++    size_t input_elements_ = 0, output_elements_ = 0;
++    size_t input_bytes_ = 0, output_bytes_ = 0;
++    cudaStream_t stream_ = nullptr;
++    cudaEvent_t events_[5]{}; // upload start/end, preprocess end, TRT end, D2H end
++    cudaGraphExec_t graph_exec_ = nullptr;
++    void* device_input_ = nullptr;
++    void* device_output_ = nullptr;
++    void* device_src_ = nullptr;
++    void* pinned_src_ = nullptr;
++    void* mapped_src_ = nullptr;
++    void* pinned_output_ = nullptr;
++    size_t src_capacity_ = 0;
++    bool profile_gpu_ = false, zero_copy_raw_ = false;
++    std::vector<float> decoded_;
++    void ensureSource(size_t nbytes);
++    const std::vector<float>& execute(GpuTimings& timings, bool has_upload, bool has_preprocess);
++};
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tracker.cpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tracker.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/tracker.cpp	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/tracker.cpp	2026-12-06 10:55:57.695122377 +0000
+@@ -51,9 +51,9 @@
+ 
+   // 优先选择靠近图像中心的装甲板
+   armors.sort([](const Armor & a, const Armor & b) {
+-    cv::Point2f img_center(1440 / 2, 1080 / 2);  // TODO
+-    auto distance_1 = cv::norm(a.center - img_center);
+-    auto distance_2 = cv::norm(b.center - img_center);
++    const cv::Point2f img_center_norm(0.5F, 0.5F);
++    const auto distance_1 = cv::norm(a.center_norm - img_center_norm);
++    const auto distance_2 = cv::norm(b.center_norm - img_center_norm);
+     return distance_1 < distance_2;
+   });
+ 
+@@ -116,9 +116,9 @@
+ 
+   // 优先选择靠近图像中心的装甲板
+   armors.sort([](const Armor & a, const Armor & b) {
+-    cv::Point2f img_center(1440 / 2, 1080 / 2);  // TODO
+-    auto distance_1 = cv::norm(a.center - img_center);
+-    auto distance_2 = cv::norm(b.center - img_center);
++    const cv::Point2f img_center_norm(0.5F, 0.5F);
++    const auto distance_1 = cv::norm(a.center_norm - img_center_norm);
++    const auto distance_2 = cv::norm(b.center_norm - img_center_norm);
+     return distance_1 < distance_2;
+   });
+ 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/yolo.cpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/yolo.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/yolo.cpp	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/yolo.cpp	2026-12-06 10:55:30.357570005 +0000
+@@ -2,9 +2,14 @@
+ 
+ #include <yaml-cpp/yaml.h>
+ 
++#include <stdexcept>
++
++#include "yolos/yolo_trt.hpp"
++#ifdef SP_ENABLE_LEGACY_OPENVINO
+ #include "yolos/yolo11.hpp"
+ #include "yolos/yolov5.hpp"
+ #include "yolos/yolov8.hpp"
++#endif
+ 
+ namespace auto_aim
+ {
+@@ -13,18 +18,26 @@
+   auto yaml = YAML::LoadFile(config_path);
+   auto yolo_name = yaml["yolo_name"].as<std::string>();
+ 
+-  if (yolo_name == "yolov8") {
++  if (yolo_name == "tensorrt" || yolo_name == "trt") {
++    yolo_ = std::make_unique<YOLOTRT>(config_path, debug);
++  }
++#ifdef SP_ENABLE_LEGACY_OPENVINO
++  else if (yolo_name == "yolov8") {
+     yolo_ = std::make_unique<YOLOV8>(config_path, debug);
+   }
+-
+   else if (yolo_name == "yolo11") {
+     yolo_ = std::make_unique<YOLO11>(config_path, debug);
+   }
+-
+   else if (yolo_name == "yolov5") {
+     yolo_ = std::make_unique<YOLOV5>(config_path, debug);
+   }
+-
++#else
++  else if (yolo_name == "yolov8" || yolo_name == "yolo11" || yolo_name == "yolov5") {
++    throw std::runtime_error(
++      "Legacy OpenVINO YOLO backend is disabled. Set yolo_name: tensorrt for Jetson, or rebuild "
++      "with -DSP_ENABLE_LEGACY_OPENVINO=ON.");
++  }
++#endif
+   else {
+     throw std::runtime_error("Unknown yolo name: " + yolo_name + "!");
+   }
+@@ -41,4 +54,4 @@
+   return yolo_->postprocess(scale, output, bgr_img, frame_count);
+ }
+ 
+-}  // namespace auto_aim
+\ No newline at end of file
++}  // namespace auto_aim
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/yolo.hpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/yolo.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/yolo.hpp	2026-08-13 04:54:28.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/yolo.hpp	2026-12-06 10:55:31.124374623 +0000
+@@ -1,7 +1,10 @@
+ #ifndef AUTO_AIM__YOLO_HPP
+ #define AUTO_AIM__YOLO_HPP
+ 
++#include <list>
++#include <memory>
+ #include <opencv2/opencv.hpp>
++#include <string>
+ 
+ #include "armor.hpp"
+ 
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/yolos/yolo_trt.cpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/yolos/yolo_trt.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/yolos/yolo_trt.cpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/yolos/yolo_trt.cpp	2026-12-06 10:59:45.172211266 +0000
+@@ -0,0 +1,162 @@
++#include "yolo_trt.hpp"
++
++#include <fmt/core.h>
++#include <yaml-cpp/yaml.h>
++
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++
++#include "tasks/auto_aim/tensorrt/detection.hpp"
++#include "tasks/auto_aim/tensorrt/frames.hpp"
++#include "tasks/auto_aim/tensorrt/preprocess.hpp"
++#include "tools/img_tools.hpp"
++#include "tools/logger.hpp"
++
++namespace auto_aim
++{
++namespace
++{
++bool optional_bool(const YAML::Node & yaml, const char * key, bool fallback)
++{
++  return yaml[key] ? yaml[key].as<bool>() : fallback;
++}
++
++int optional_int(const YAML::Node & yaml, const char * key, int fallback)
++{
++  return yaml[key] ? yaml[key].as<int>() : fallback;
++}
++
++std::string engine_path_from(const YAML::Node & yaml)
++{
++  if (yaml["trt_engine_path"]) return yaml["trt_engine_path"].as<std::string>();
++  if (yaml["engine_path"]) return yaml["engine_path"].as<std::string>();
++  throw std::runtime_error("TensorRT selected but trt_engine_path/engine_path is missing");
++}
++}  // namespace
++
++YOLOTRT::YOLOTRT(const std::string & config_path, bool debug) : debug_(debug)
++{
++  auto yaml = YAML::LoadFile(config_path);
++  const auto engine_path = engine_path_from(yaml);
++
++  model_bgr_ = optional_bool(yaml, "trt_model_bgr", optional_bool(yaml, "model_bgr", false));
++  profile_gpu_ = optional_bool(yaml, "trt_profile_gpu", optional_bool(yaml, "profile_gpu", false));
++  const bool zero_copy_raw =
++    optional_bool(yaml, "trt_zero_copy_raw", optional_bool(yaml, "zero_copy_raw", false));
++  const bool cuda_graph =
++    optional_bool(yaml, "trt_cuda_graph", optional_bool(yaml, "cuda_graph", false));
++  log_interval_ = optional_int(yaml, "trt_log_interval", 0);
++
++  use_roi_ = optional_bool(yaml, "use_roi", false);
++  if (use_roi_) {
++    if (!yaml["roi"]) throw std::runtime_error("use_roi=true but roi is missing");
++    const auto r = yaml["roi"];
++    roi_ = cv::Rect(
++      r["x"].as<int>(), r["y"].as<int>(), r["width"].as<int>(), r["height"].as<int>());
++  }
++
++  YAML::Node adapter_yaml = YAML::Clone(yaml);
++  if (yaml["trt_min_confidence"])
++    adapter_yaml["min_confidence"] = yaml["trt_min_confidence"].as<float>();
++  if (!adapter_yaml["recognize_all"]) adapter_yaml["recognize_all"] = true;
++  adapter_ = std::make_unique<InfantryAdapter>(adapter_yaml);
++  trt_ = std::make_unique<TensorRT>(engine_path, profile_gpu_, zero_copy_raw);
++  if (cuda_graph) trt_->enableCudaGraph();
++
++  tools::logger()->info(
++    "[YOLOTRT] engine={} input=640x640 output=[1,30,18] RGB={} ROI={} threshold={:.3f}",
++    engine_path, !model_bgr_, use_roi_, adapter_->threshold());
++}
++
++std::list<Armor> YOLOTRT::detect(const cv::Mat & raw_img, int frame_count)
++{
++  if (raw_img.empty()) {
++    tools::logger()->warn("[YOLOTRT] Empty image, camera drop");
++    return {};
++  }
++  if (raw_img.type() != CV_8UC3) {
++    throw std::runtime_error("YOLOTRT expects CV_8UC3 BGR image from SP camera");
++  }
++
++  cv::Mat infer_img = raw_img;
++  cv::Point2f offset{0.f, 0.f};
++  if (use_roi_) {
++    cv::Rect bounded = roi_;
++    if (bounded.width < 0) bounded.width = raw_img.cols - bounded.x;
++    if (bounded.height < 0) bounded.height = raw_img.rows - bounded.y;
++    bounded &= cv::Rect(0, 0, raw_img.cols, raw_img.rows);
++    if (bounded.width <= 0 || bounded.height <= 0)
++      throw std::runtime_error("Configured ROI is outside the camera image");
++    infer_img = raw_img(bounded);
++    offset = cv::Point2f(static_cast<float>(bounded.x), static_cast<float>(bounded.y));
++  }
++
++  CameraFrame frame;
++  frame.bgr = infer_img;
++  GpuTimings timings;
++  const auto & prediction = trt_->runGpu(frame, model_bgr_, timings);
++  const auto lb = letterboxFor(infer_img.size());
++
++  float max_score = 0.f;
++  const auto detections =
++    decodeDetections(prediction, lb, infer_img.size(), adapter_->threshold(), max_score);
++  auto armors = adapter_->convert(detections, infer_img.size());
++  if (use_roi_) apply_roi_offset(armors, offset, raw_img.size());
++
++  ++detect_count_;
++  if (log_interval_ > 0 && detect_count_ % static_cast<unsigned long long>(log_interval_) == 0) {
++    tools::logger()->info(
++      "[YOLOTRT] frames={} armors={} max_score={:.3f} H2D={:.3f}ms pre={:.3f}ms infer={:.3f}ms D2H={:.3f}ms",
++      detect_count_, armors.size(), max_score, timings.h2d_ms, timings.preprocess_ms,
++      timings.infer_ms, timings.d2h_ms);
++  }
++
++  if (debug_) draw_debug(raw_img, armors, frame_count, timings);
++  return armors;
++}
++
++void YOLOTRT::apply_roi_offset(
++  std::list<Armor> & armors, const cv::Point2f & offset, const cv::Size & full_size) const
++{
++  for (auto & armor : armors) {
++    for (auto & p : armor.points) p += offset;
++    armor.center += offset;
++    armor.box.x += static_cast<int>(std::lround(offset.x));
++    armor.box.y += static_cast<int>(std::lround(offset.y));
++    armor.center_norm = {
++      armor.center.x / static_cast<float>(full_size.width),
++      armor.center.y / static_cast<float>(full_size.height)};
++  }
++}
++
++void YOLOTRT::draw_debug(
++  const cv::Mat & img, const std::list<Armor> & armors, int frame_count,
++  const GpuTimings & timings) const
++{
++  cv::Mat view = img.clone();
++  tools::draw_text(view, fmt::format("[TRT {}]", frame_count), {10, 30}, {255, 255, 255});
++  tools::draw_text(
++    view, fmt::format("infer {:.2f} ms | armors {}", timings.infer_ms, armors.size()),
++    {10, 58}, {255, 255, 255});
++
++  for (const auto & armor : armors) {
++    const auto info = fmt::format(
++      "{:.2f} {} {} {}", armor.confidence, COLORS[armor.color], ARMOR_NAMES[armor.name],
++      ARMOR_TYPES[armor.type]);
++    tools::draw_points(view, armor.points, {0, 255, 0});
++    tools::draw_text(view, info, armor.center, {0, 255, 0});
++  }
++  if (use_roi_) cv::rectangle(view, roi_, cv::Scalar(0, 255, 0), 2);
++  cv::resize(view, view, {}, 0.5, 0.5);
++  cv::imshow("TensorRT detection", view);
++}
++
++std::list<Armor> YOLOTRT::postprocess(
++  double, cv::Mat &, const cv::Mat &, int)
++{
++  throw std::runtime_error(
++    "YOLOTRT::postprocess is not used: TensorRT detect() owns preprocessing and decoding");
++}
++
++}  // namespace auto_aim
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/yolos/yolo_trt.hpp /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/yolos/yolo_trt.hpp
+--- /mnt/data/sp_src/sp_vision_25-main/tasks/auto_aim/yolos/yolo_trt.hpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tasks/auto_aim/yolos/yolo_trt.hpp	2026-12-06 10:55:24.852905220 +0000
+@@ -0,0 +1,49 @@
++#ifndef AUTO_AIM__YOLO_TRT_HPP
++#define AUTO_AIM__YOLO_TRT_HPP
++
++#include <chrono>
++#include <list>
++#include <memory>
++#include <opencv2/opencv.hpp>
++#include <string>
++
++#include "tasks/auto_aim/armor.hpp"
++#include "tasks/auto_aim/tensorrt/infantry_adapter.hpp"
++#include "tasks/auto_aim/tensorrt/trt_runner.hpp"
++#include "tasks/auto_aim/yolo.hpp"
++
++namespace auto_aim
++{
++class YOLOTRT : public YOLOBase
++{
++public:
++  YOLOTRT(const std::string & config_path, bool debug);
++
++  std::list<Armor> detect(const cv::Mat & img, int frame_count) override;
++
++  // Kept only for compatibility with the legacy YOLOBase interface. TensorRT performs
++  // preprocessing/inference/postprocessing as one path, so external postprocess is unsupported.
++  std::list<Armor> postprocess(
++    double scale, cv::Mat & output, const cv::Mat & bgr_img, int frame_count) override;
++
++private:
++  std::unique_ptr<TensorRT> trt_;
++  std::unique_ptr<InfantryAdapter> adapter_;
++
++  bool debug_ = false;
++  bool model_bgr_ = false;
++  bool use_roi_ = false;
++  bool profile_gpu_ = false;
++  cv::Rect roi_{};
++  int log_interval_ = 0;
++  unsigned long long detect_count_ = 0;
++
++  void apply_roi_offset(std::list<Armor> & armors, const cv::Point2f & offset,
++                        const cv::Size & full_size) const;
++  void draw_debug(const cv::Mat & img, const std::list<Armor> & armors, int frame_count,
++                  const GpuTimings & timings) const;
++};
++
++}  // namespace auto_aim
++
++#endif  // AUTO_AIM__YOLO_TRT_HPP
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tests/trt_camera_benchmark.cpp /mnt/data/sp_mod/sp_vision_25-main/tests/trt_camera_benchmark.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tests/trt_camera_benchmark.cpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tests/trt_camera_benchmark.cpp	2026-12-06 10:57:00.184578462 +0000
+@@ -0,0 +1,56 @@
++#include <chrono>
++#include <cstdio>
++#include <opencv2/opencv.hpp>
++
++#include "io/camera.hpp"
++#include "tasks/auto_aim/yolo.hpp"
++#include "tools/exiter.hpp"
++
++using Clock = std::chrono::steady_clock;
++
++const std::string keys =
++  "{help h usage ? | | show help }"
++  "{@config-path | configs/standard3.yaml | yaml config path }";
++
++int main(int argc, char * argv[])
++{
++  cv::CommandLineParser cli(argc, argv, keys);
++  const auto config_path = cli.get<std::string>(0);
++  if (cli.has("help") || config_path.empty()) {
++    cli.printMessage();
++    return 0;
++  }
++
++  tools::Exiter exiter;
++  io::Camera camera(config_path);
++  auto_aim::YOLO detector(config_path, false);
++
++  cv::Mat img;
++  Clock::time_point captured_at;
++  auto window_begin = Clock::now();
++  auto total_begin = window_begin;
++  std::size_t window_frames = 0;
++  std::size_t total_frames = 0;
++  std::size_t total_armors = 0;
++
++  while (!exiter.exit()) {
++    camera.read(img, captured_at);
++    const auto armors = detector.detect(img);
++    total_armors += armors.size();
++    ++window_frames;
++    ++total_frames;
++
++    const auto now = Clock::now();
++    const double window_s = std::chrono::duration<double>(now - window_begin).count();
++    if (window_s >= 2.0) {
++      const double total_s = std::chrono::duration<double>(now - total_begin).count();
++      std::printf(
++        "[TRT BENCH] window %.1f FPS | average %.1f FPS | frames %zu | armors %zu | image %dx%d\n",
++        window_frames / window_s, total_frames / total_s, total_frames, total_armors, img.cols, img.rows);
++      std::fflush(stdout);
++      window_frames = 0;
++      window_begin = now;
++    }
++  }
++  return 0;
++}
+diff -ruN '--exclude=*.engine' '--exclude=SP_JETSON_TRT_CHANGES.patch' /mnt/data/sp_src/sp_vision_25-main/tests/trt_mapping_test.cpp /mnt/data/sp_mod/sp_vision_25-main/tests/trt_mapping_test.cpp
+--- /mnt/data/sp_src/sp_vision_25-main/tests/trt_mapping_test.cpp	1970-01-01 00:00:00.000000000 +0000
++++ /mnt/data/sp_mod/sp_vision_25-main/tests/trt_mapping_test.cpp	2026-12-06 10:56:22.326408329 +0000
+@@ -0,0 +1,97 @@
++// 适配器单元测试：核对模型类别/颜色过滤和装甲板角点映射。
++#include "infantry_adapter.hpp"
++#include "detection.hpp"
++#include <yaml-cpp/yaml.h>
++#include <cmath>
++#include <iostream>
++#include <limits>
++#include <stdexcept>
++#include <vector>
++#define CHECK(expr) do { if(!(expr)) throw std::runtime_error("Failed: " #expr); } while(0)
++
++static Detection sample(int id,int color=1,float score=.9f) {
++  Detection d{};
++  d.class_id=id;d.color=color;d.confidence=score;
++  d.box={140,180,100,50};
++  // Deliberately scrambled corners: TR,BR,TL,BL
++  d.corners={cv::Point2f(240.f,180.f),cv::Point2f(240.f,230.f),
++             cv::Point2f(140.f,180.f),cv::Point2f(140.f,230.f)};
++  return d;
++}
++static void expectedCorners(const auto_aim::Armor& a) {
++  CHECK(a.points.size()==4);
++  CHECK(a.points[0]==cv::Point2f(140.f,180.f));
++  CHECK(a.points[1]==cv::Point2f(240.f,180.f));
++  CHECK(a.points[2]==cv::Point2f(240.f,230.f));
++  CHECK(a.points[3]==cv::Point2f(140.f,230.f));
++}
++int main() {
++  const auto all=YAML::Load("recognize_all: true\nmin_confidence: 0.25\n");
++  InfantryAdapter any(all);
++  CHECK(any.recognizeAll());
++  const auto_aim::ArmorName name[12]={
++    auto_aim::sentry,auto_aim::two,auto_aim::three,auto_aim::four,
++    auto_aim::five,auto_aim::outpost,auto_aim::sentry,auto_aim::one,
++    auto_aim::three,auto_aim::four,auto_aim::five,auto_aim::base};
++  const auto_aim::Color color[4]={auto_aim::blue,auto_aim::red,
++                                   auto_aim::extinguish,auto_aim::purple};
++  for(int id=0;id<12;++id) {
++    for(int c=0;c<4;++c) {
++      const auto d=sample(id,c);
++      CHECK(any.accepts(d));
++      const auto a=any.convert({d},{1280,960});
++      CHECK(a.size()==1);
++      CHECK(a.front().name==name[id]);
++      CHECK(a.front().type==(id<6?auto_aim::small:auto_aim::big));
++      CHECK(a.front().color==color[c]);
++      CHECK(a.front().class_id==id);
++      expectedCorners(a.front());
++    }
++  }
++  CHECK(!any.accepts(sample(-1)));
++  CHECK(!any.accepts(sample(12)));
++  CHECK(!any.accepts(sample(2,4)));
++  CHECK(!any.accepts(sample(2,1,.1f)));
++  CHECK(!any.accepts(sample(2,1,std::numeric_limits<float>::quiet_NaN())));
++
++  InfantryAdapter filtered(YAML::Load(
++    "recognize_all: false\nenemy_color: red\ninfantry_numbers: [3, 5]\nmin_confidence: 0.25\n"));
++  CHECK(!filtered.recognizeAll());
++  for(int id=0;id<12;++id) {
++    const bool wanted=(id==2 || id==4 || id==8 || id==10);
++    CHECK(filtered.accepts(sample(id,1))==wanted);
++    CHECK(!filtered.accepts(sample(id,0)));
++    CHECK(!filtered.accepts(sample(id,2)));
++    CHECK(!filtered.accepts(sample(id,3)));
++  }
++  CHECK(filtered.convert({sample(2,1),sample(3,1),sample(10,1)}, {1280,960}).size()==2);
++  InfantryAdapter blue(YAML::Load(
++    "recognize_all: false\nenemy_color: blue\ninfantry_numbers: [4]\nmin_confidence: .25\n"));
++  CHECK(blue.accepts(sample(3,0)));
++  CHECK(blue.accepts(sample(9,0)));
++  CHECK(!blue.accepts(sample(3,1)));
++  CHECK(!blue.accepts(sample(2,0)));
++  CHECK(blue.convert({sample(3,0)}, {1280,960}).front().color==auto_aim::blue);
++  // Backwards compatibility: old YAML without recognize_all is still filtered.
++  InfantryAdapter legacy(YAML::Load("enemy_color: red\ninfantry_numbers: [3]\n"));
++  CHECK(!legacy.recognizeAll());
++  CHECK(legacy.accepts(sample(2,1)));
++  CHECK(!legacy.accepts(sample(4,1)));
++
++  std::vector<float> output(30*18,0.f);
++  auto* d=output.data();
++  d[0]=80.f;d[1]=170.f;d[2]=120.f;d[3]=190.f;
++  d[4]=.9f;d[5]=2.f;d[6]=.1f;d[7]=.9f;
++  d[10]=80.25f;d[11]=170.5f;d[12]=119.9f;d[13]=170.5f;
++  d[14]=119.9f;d[15]=189.5f;d[16]=80.25f;d[17]=189.5f;
++  Letterbox lb{};lb.scale=.5f;lb.left=0;lb.top=80;
++  float max_score=0;
++  auto decoded=decodeDetections(output,lb,cv::Size(1280,960),.25f,max_score);
++  CHECK(decoded.size()==1);
++  CHECK(std::abs(decoded[0].corners[0].x-160.5f)<.001f);
++  CHECK(std::abs(decoded[0].corners[0].y-181.f)<.001f);
++  CHECK(filtered.convert(decoded,cv::Size(1280,960)).size()==1);
++  CHECK(any.convert(decoded,cv::Size(1280,960)).size()==1);
++  std::cout<<"PASS: all 12 model classes x 4 colors; selective red/blue + numbers;"
++           <<" PnP corners; letterbox; invalid IDs and scores\n";
++}

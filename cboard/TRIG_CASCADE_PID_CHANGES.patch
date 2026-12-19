@@ -1,0 +1,273 @@
+--- /mnt/data/rmul2026_original_compare/rmul2026_autofire_fixed/User/module/shoot.h	2026-12-08 12:22:36.000000000 +0000
++++ /mnt/data/rmul2026_autofire_fixed_mod/rmul2026_autofire_fixed/User/module/shoot.h	2026-12-12 11:45:03.505020040 +0000
+@@ -41,25 +41,28 @@
+ 
+ /* 射击参数的结构体，包含所有初始化用的参数，通常是const，存好几组。*/
+ typedef struct {
+-  KPID_Params_t fric_pid_param; /* 摩擦轮电机控制PID的参数 */
+-  KPID_Params_t trig_pid_param; /* 扳机电机控制PID的参数 */
++  KPID_Params_t fric_pid_param;       /* 摩擦轮电机速度PID参数 */
++  KPID_Params_t trig_pid_param;       /* 拨弹位置外环PID参数：角度(rad) -> 电机目标转速(RPM) */
++  KPID_Params_t trig_speed_pid_param; /* 拨弹速度内环PID参数：电机转速(RPM) -> 归一化电流 */
+   /* 低通滤波器截止频率 */
+   struct {
+     /* 输入 */
+     struct {
+-      float fric; /* 摩擦轮电机 */
+-      float trig; /* 扳机电机 */
++      float fric; /* 摩擦轮电机转速反馈 */
++      float trig; /* 拨弹电机转速反馈（保留字段名trig，实际滤波的是RPM） */
+     } in;
+ 
+     /* 输出 */
+     struct {
+-      float fric; /* 摩擦轮电机 */
+-      float trig; /* 扳机电机 */
++      float fric; /* 摩擦轮电机输出 */
++      float trig; /* 拨弹电机电流输出 */
+     } out;
+   } low_pass_cutoff_freq;
+ 
+-  float num_trig_tooth;   /* 拨弹盘中一圈能存储几颗弹丸 */
+-  float trig_gear_ratio;  /* 拨弹电机减速比 3508:19, 2006:36 */
++  float num_trig_tooth;      /* 拨弹盘中一圈能存储几颗弹丸 */
++  float trig_gear_ratio;     /* 拨弹电机减速比 3508:19, 2006:36 */
++  float trig_angle_deadband; /* 拨弹盘到位角度死区，单位：rad；死区内不继续追位置 */
++  float trig_stop_rpm;       /* 到位后判定静止的电机转速阈值，单位：RPM */
+   float fric_radius;      /* 摩擦轮半径，单位：米 */
+   float cover_open_duty;  /* 弹舱盖打开时舵机PWM占空比 */
+   float cover_close_duty; /* 弹舱盖关闭时舵机PWM占空比 */
+@@ -107,20 +110,23 @@
+   /* 反馈信息 */
+   struct {
+     float fric_rpm[2];      /* 摩擦轮电机转速，单位：RPM */
+-    float trig_motor_angle; /* 拨弹电机角度，单位：弧度 */
+-    float trig_angle;       /* 拨弹转盘角度，单位：弧度 */
++    float trig_motor_angle; /* 拨弹电机转子角度，单位：弧度 */
++    float trig_motor_rpm;   /* 拨弹电机转子速度，单位：RPM */
++    float trig_angle;       /* 拨弹转盘输出轴角度，单位：弧度 */
+   } feedback;
+ 
+   /* PID计算的目标值 */
+   struct {
+-    float fric_rpm[2]; /* 摩擦轮电机转速，单位：RPM */
+-    float trig_angle;  /* 拨弹电机角度，单位：弧度 */
++    float fric_rpm[2];  /* 摩擦轮电机转速，单位：RPM */
++    float trig_angle;   /* 拨弹盘目标角度，单位：弧度 */
++    float trig_rpm;     /* 位置外环输出的拨弹电机目标转速，单位：RPM */
+   } setpoint;
+ 
+   /* 反馈控制用的PID */
+   struct {
+-    KPID_t fric[2]; /* 控制摩擦轮 */
+-    KPID_t trig;    /* 控制拨弹电机 */
++    KPID_t fric[2];    /* 摩擦轮速度环 */
++    KPID_t trig;       /* 拨弹位置外环；保留trig字段名兼容原工程监视配置 */
++    KPID_t trig_speed; /* 拨弹速度内环 */
+   } pid;
+ 
+   /* 过滤器 */
+--- /mnt/data/rmul2026_original_compare/rmul2026_autofire_fixed/User/module/shoot.c	2026-12-08 12:22:36.000000000 +0000
++++ /mnt/data/rmul2026_autofire_fixed_mod/rmul2026_autofire_fixed/User/module/shoot.c	2026-12-12 11:45:29.696834308 +0000
+@@ -40,9 +40,13 @@
+     LowPassFilter2p_Reset(s->filter.in.fric + i, 0.0f);
+     LowPassFilter2p_Reset(s->filter.out.fric + i, 0.0f);
+   }
++  /* 拨弹改为“位置外环 + 速度内环”：切换模式时两个环都要清零。
++   * 速度反馈滤波器用当前电机RPM复位，避免模式切换瞬间产生假的速度跳变。 */
+   PID_Reset(&(s->pid.trig));
+-  LowPassFilter2p_Reset(&(s->filter.in.trig), 0.0f);
++  PID_Reset(&(s->pid.trig_speed));
++  LowPassFilter2p_Reset(&(s->filter.in.trig), s->feedback.trig_motor_rpm);
+   LowPassFilter2p_Reset(&(s->filter.out.trig), 0.0f);
++  s->setpoint.trig_rpm = 0.0f;
+ 
+   while (fabsf(CircleError(s->setpoint.trig_angle, s->feedback.trig_angle,
+                            M_2PI)) >= M_2PI / s->param->num_trig_tooth / 2.0f) {
+@@ -129,9 +133,16 @@
+                          param->low_pass_cutoff_freq.out.fric);
+   }
+ 
+-  PID_Init(&(s->pid.trig), KPID_MODE_CALC_D, target_freq,
++  /* 拨弹采用串级控制：
++   * 1) 位置外环：拨弹盘角度(rad) -> M2006目标转速(RPM)；
++   * 2) 速度内环：M2006目标转速(RPM) -> 归一化电流输出。
++   * 两个环均不再对循环角度做离散D，彻底避开0/2PI跨界导致的D项尖峰。 */
++  PID_Init(&(s->pid.trig), KPID_MODE_NO_D, target_freq,
+            &(param->trig_pid_param));
++  PID_Init(&(s->pid.trig_speed), KPID_MODE_NO_D, target_freq,
++           &(param->trig_speed_pid_param));
+ 
++  /* 这里的trig输入滤波器现在专门滤M2006转子速度RPM，不再滤循环角度。 */
+   LowPassFilter2p_Init(&(s->filter.in.trig), target_freq,
+                        param->low_pass_cutoff_freq.in.trig);
+   LowPassFilter2p_Init(&(s->filter.out.trig), target_freq,
+@@ -158,9 +169,12 @@
+     s->feedback.fric_rpm[i] = can->motor.shoot.as_array[i].rotor_speed;
+   }
+ 
+-  /* 更新拨弹电机 */
++  /* 更新拨弹电机。
++   * CAN的rotor_speed就是M2006转子RPM，可直接作为速度内环反馈。
++   * 位置仍通过转子角增量除以减速比积分得到拨弹盘输出轴角度。 */
+   float last_trig_motor_angle = s->feedback.trig_motor_angle;
+   s->feedback.trig_motor_angle = can->motor.shoot.named.trig.rotor_angle;
++  s->feedback.trig_motor_rpm = can->motor.shoot.named.trig.rotor_speed;
+   float motor_angle_delta =
+       CircleError(s->feedback.trig_motor_angle, last_trig_motor_angle, M_2PI);
+   CircleAdd(&(s->feedback.trig_angle),
+@@ -276,13 +290,46 @@
+ 
+     case SHOOT_MODE_SAFE:
+     case SHOOT_MODE_LOADED:
+-      /* 控制拨弹电机 */
+-      s->feedback.trig_angle =
+-          LowPassFilter2p_Apply(&(s->filter.in.trig), s->feedback.trig_angle);
++      /* ==================== 拨弹串级控制 ====================
++       * 外环：位置误差 -> 目标电机RPM
++       * 内环：目标电机RPM -> M2006电流
++       *
++       * 关键点：
++       * - 不再对0~2PI循环角度做D项，避免359°/0°跨界产生巨大微分尖峰；
++       * - 目标位置附近加入角度死区，消除齿隙造成的左右反复追零；
++       * - 进入死区后先用速度环刹到低速，真正静止后输出0，防止持续嗡鸣/高频抖动。 */
++      const float trig_angle_err =
++          CircleError(s->setpoint.trig_angle, s->feedback.trig_angle, M_2PI);
++
++      if (fabsf(trig_angle_err) <= s->param->trig_angle_deadband) {
++        /* 已进入目标死区：不再由位置环追零，目标速度直接设为0。 */
++        s->setpoint.trig_rpm = 0.0f;
++        PID_ResetIntegral(&(s->pid.trig));
++      } else {
++        /* 位置外环输出单位是RPM，out_limit就是最大目标电机转速。 */
++        s->setpoint.trig_rpm =
++            PID_Calc(&(s->pid.trig), s->setpoint.trig_angle,
++                     s->feedback.trig_angle, 0.0f, s->dt);
++      }
++
++      /* 只对速度反馈做低通，避免直接滤循环角度引入跨界错误。 */
++      const float trig_rpm_fb = LowPassFilter2p_Apply(
++          &(s->filter.in.trig), s->feedback.trig_motor_rpm);
+ 
++      /* 速度内环输出为[-out_limit, +out_limit]的归一化电流，
++       * 后续CAN层会乘CAN_M2006_MAX_ABS_LSB(10000)。 */
+       s->out[SHOOT_ACTR_TRIG_IDX] =
+-          PID_Calc(&(s->pid.trig), s->setpoint.trig_angle,
+-                   s->feedback.trig_angle, 0.0f, s->dt);
++          PID_Calc(&(s->pid.trig_speed), s->setpoint.trig_rpm, trig_rpm_fb,
++                   0.0f, s->dt);
++
++      /* 到位并且速度已经很低后彻底释放小电流。
++       * 轻碰但仍在死区内不会左右抖；被推离死区后外环会重新拉回目标。 */
++      if ((fabsf(trig_angle_err) <= s->param->trig_angle_deadband) &&
++          (fabsf(trig_rpm_fb) <= s->param->trig_stop_rpm)) {
++        s->out[SHOOT_ACTR_TRIG_IDX] = 0.0f;
++        PID_ResetIntegral(&(s->pid.trig_speed));
++      }
++
+       s->out[SHOOT_ACTR_TRIG_IDX] = LowPassFilter2p_Apply(
+           &(s->filter.out.trig), s->out[SHOOT_ACTR_TRIG_IDX]);
+ 
+--- /mnt/data/rmul2026_original_compare/rmul2026_autofire_fixed/User/module/config.c	2026-12-08 12:23:51.000000000 +0000
++++ /mnt/data/rmul2026_autofire_fixed_mod/rmul2026_autofire_fixed/User/module/config.c	2026-12-12 11:45:46.549165292 +0000
+@@ -143,28 +143,45 @@
+       .out_limit = 0.5f,
+       .d_cutoff_freq = -1.0f,
+     },
++    /* 拨弹位置外环：角度误差(rad) -> M2006目标转速(RPM)。
++     * 注意：这里的out_limit已经不是电流，而是“最大目标RPM”。 */
+     .trig_pid_param = {
+-      .k = 12.0f,
++      .k = 5000.0f,
+       .p = 1.0f,
+       .i = 0.0f,
+-      .d = 0.0450000018f,
+-      .i_limit = 1.0f,
+-      .out_limit = 1.0f,
++      .d = 0.0f,
++      .i_limit = 0.0f,
++      .out_limit = 4500.0f,
+       .d_cutoff_freq = -1.0f,
+       .range = M_2PI,
+     },
++    /* 拨弹速度内环：M2006目标RPM -> 归一化电流。
++     * 0.70最终对应CAN电流指令约7000/10000。先用P环保证稳定，
++     * 如果后续确认无振荡但负载下跟速偏软，再小幅增加k，不建议先加I。 */
++    .trig_speed_pid_param = {
++      .k = 0.00030f,
++      .p = 1.0f,
++      .i = 0.0f,
++      .d = 0.0f,
++      .i_limit = 0.0f,
++      .out_limit = 0.70f,
++      .d_cutoff_freq = -1.0f,
++      .range = -1.0f,
++    },
+     .low_pass_cutoff_freq = {
+       .in = {
+         .fric = -1.0f,
+-        .trig = -1.0f,
++        .trig = 60.0f, /* M2006速度反馈低通，单位Hz */
+       },
+       .out = {
+         .fric = -1.0f,
+-        .trig = -1.0f,
++        .trig = -1.0f, /* 电流输出不额外滤波，减少内环相位滞后 */
+       },
+     },
+     .num_trig_tooth = 8.0f,
+     .trig_gear_ratio = 36.0f,
++    .trig_angle_deadband = 0.015f, /* 约0.86°输出轴死区，抑制齿隙抖动 */
++    .trig_stop_rpm = 50.0f,       /* 进入死区且低于50RPM后彻底置零电流 */
+     .fric_radius = 0.03f,
+     .cover_open_duty = 0.10f,
+     .cover_close_duty = 0.050f,
+@@ -371,28 +388,42 @@
+       .out_limit = 0.5f,
+       .d_cutoff_freq = -1.0f,
+     },
++    /* Hero同样使用拨弹串级控制。位置外环输出单位为RPM。 */
+     .trig_pid_param = {
+-      .k = 10.0f,
++      .k = 4500.0f,
+       .p = 1.0f,
+       .i = 0.0f,
+-      .d = 0.032f,
+-      .i_limit = 1.0f,
+-      .out_limit = 1.0f,
++      .d = 0.0f,
++      .i_limit = 0.0f,
++      .out_limit = 4000.0f,
+       .d_cutoff_freq = -1.0f,
+       .range = M_2PI,
+     },
++    /* Hero拨弹速度内环：RPM -> 归一化电流。 */
++    .trig_speed_pid_param = {
++      .k = 0.00030f,
++      .p = 1.0f,
++      .i = 0.0f,
++      .d = 0.0f,
++      .i_limit = 0.0f,
++      .out_limit = 0.70f,
++      .d_cutoff_freq = -1.0f,
++      .range = -1.0f,
++    },
+     .low_pass_cutoff_freq = {
+       .in = {
+         .fric = -1.0f,
+-        .trig = -1.0f,
++        .trig = 60.0f, /* M2006速度反馈低通，单位Hz */
+       },
+       .out = {
+         .fric = -1.0f,
+-        .trig = -1.0f,
++        .trig = -1.0f, /* 电流输出不额外滤波，减少内环相位滞后 */
+       },
+     },
+     .num_trig_tooth = 8.0f,
+     .trig_gear_ratio = 3591.0f / 187.0f,
++    .trig_angle_deadband = 0.015f, /* 约0.86°输出轴死区 */
++    .trig_stop_rpm = 50.0f,
+     .fric_radius = 0.03f,
+     .cover_open_duty = 0.125f,
+     .cover_close_duty = 0.075f,
