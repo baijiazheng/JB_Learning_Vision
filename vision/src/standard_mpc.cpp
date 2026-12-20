@@ -138,6 +138,7 @@ int main(int argc, char * argv[])
       const Eigen::Vector3d chassis_velocity_world =
         solver.R_gimbal2world() * chassis_velocity_gimbal;
       const Eigen::Vector2d ego_velocity_world = chassis_velocity_world.head<2>();
+      
       auto targets = tracker.track(armors, t, true, ego_velocity_world);
       const auto track_t1 = std::chrono::steady_clock::now();
       if (!targets.empty())
@@ -187,6 +188,7 @@ int main(int argc, char * argv[])
 
     }
 #endif
+
     else
       gimbal.send(false, false, 0, 0, 0, 0, 0, 0);
   }
