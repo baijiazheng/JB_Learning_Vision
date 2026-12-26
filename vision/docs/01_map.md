@@ -13,7 +13,7 @@
 ## 数据流
 YOLO → armors → tracker.track() → targets → planner.plan() → gimbal.send()
 
-## 三个问题的答案
+## 三个线程的总结
 ```
 ① 主线程：确定当前模式->获取一帧和时间戳->
     获取当前时间戳t的IMU的姿态(四元数q)和云台状态gs(yaw,pitch,速度,弹速,底盘速度)->
